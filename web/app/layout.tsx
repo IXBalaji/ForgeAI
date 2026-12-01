@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { DiagnosticsBanner } from "@/components/diagnostics-banner";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -37,6 +38,7 @@ export default function RootLayout({
             </div>
           </div>
         </nav>
+        <DiagnosticsBanner />
         {children}
       </body>
     </html>

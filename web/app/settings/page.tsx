@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { DiagnosticsPanel } from "@/components/diagnostics-panel";
 
 interface EmailSettings {
   emailTo: string;
@@ -196,6 +197,8 @@ export default function SettingsPage() {
           </button>
         </div>
       </div>
+
+      <DiagnosticsPanel />
     </main>
   );
 }

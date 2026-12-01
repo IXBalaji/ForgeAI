@@ -7,32 +7,11 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import { join, resolve } from "node:path";
 
-// --- Mirrors src/diagnostics/types.ts -------------------------------------
-export type CheckId = "jira" | "github" | "anthropic" | "smtp" | "langsmith" | "slack";
-export type Severity = "critical" | "optional";
-export type CheckStatus = "ok" | "failed" | "not_configured";
-export type FailureKind = "auth" | "unreachable" | "missing";
+import type { CheckResult, DiagnosticsReport } from "./diagnostics-shared";
+import { getBlockingFailures } from "./diagnostics-shared";
 
-export interface CheckResult {
-  id: CheckId;
-  label: string;
-  severity: Severity;
-  status: CheckStatus;
-  failureKind?: FailureKind;
-  message: string;
-  durationMs: number;
-  ranAt: string;
-}
+export * from "./diagnostics-shared";
 
-export interface DiagnosticsReport {
-  results: CheckResult[];
-  blocked: boolean;
-  warnings: CheckId[];
-  ranAt: string;
-}
-// ---------------------------------------------------------------------------
-
-const STALE_MS = 60 * 60 * 1000;
 const DEFAULT_TIMEOUT_MS = 120_000;
 
 function repoRoot(): string {
@@ -53,25 +32,6 @@ export function readCachedReport(): DiagnosticsReport | null {
   } catch {
     return null;
   }
-}
-
-export function getBlockingFailures(report: DiagnosticsReport | null): CheckResult[] {
-  if (!report) return [];
-  return report.results.filter((r) => r.severity === "critical" && r.status === "failed");
-}
-
-export function getWarnings(report: DiagnosticsReport | null): CheckResult[] {
-  if (!report) return [];
-  return report.results.filter(
-    (r) => r.severity === "optional" && (r.status === "failed" || r.status === "not_configured"),
-  );
-}
-
-export function isStale(report: DiagnosticsReport | null, now: number = Date.now()): boolean {
-  if (!report) return false;
-  const t = Date.parse(report.ranAt);
-  if (Number.isNaN(t)) return false;
-  return now - t > STALE_MS;
 }
 
 export function runDiagnosticsCli(
