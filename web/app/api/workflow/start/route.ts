@@ -19,7 +19,12 @@ import { iterationCycles } from "@/lib/schema";
 import { eq, isNull } from "drizzle-orm";
 import { getActiveRun, clearActiveRun } from "@/lib/run-registry";
 import { spawnOrchestrator, spawnTestCommand } from "@/lib/process-runner";
-import type { StartResponse, ConflictResponse } from "@/lib/types";
+import { evaluateStartGate } from "@/lib/diagnostics";
+import type {
+  StartResponse,
+  ConflictResponse,
+  DiagnosticsBlockedResponse,
+} from "@/lib/types";
 
 const VALID_MODES = ["scan", "triage", "full"] as const;
 type WorkflowMode = (typeof VALID_MODES)[number];
@@ -40,6 +45,23 @@ export async function POST(request: Request) {
     }
   } catch {
     // No body (or invalid JSON) — default to "full" for backward compatibility.
+  }
+
+  // Diagnostics gate: block before touching run state (no DB writes, no spawn).
+  const gate = await evaluateStartGate();
+  if (!gate.allowed) {
+    return NextResponse.json<DiagnosticsBlockedResponse>(
+      {
+        error: "diagnostics_failed",
+        failures: gate.failures.map((f) => ({
+          id: f.id,
+          label: f.label,
+          failureKind: f.failureKind,
+          message: f.message,
+        })),
+      },
+      { status: 503 },
+    );
   }
 
   const database = requireDb();

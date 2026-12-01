@@ -116,6 +116,16 @@ export interface StartResponse {
   startedAt: string;
 }
 
+export interface DiagnosticsBlockedResponse {
+  error: "diagnostics_failed";
+  failures: {
+    id: string;
+    label: string;
+    failureKind?: string;
+    message: string;
+  }[];
+}
+
 export interface ConflictResponse {
   error: "already_running" | "stalled";
   cycleId: string;
