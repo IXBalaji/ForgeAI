@@ -1,17 +1,18 @@
 import { cleanEnv, probe, scrub } from "./http.js";
-import type { CheckId, CheckResult, FailureKind } from "./types.js";
+import type { CheckId, CheckResult, CheckStatus, FailureKind, Severity } from "./types.js";
 
 export interface CheckOpts {
   timeoutMs?: number;
 }
 
-type Outcome = { status: "ok" | "failed"; failureKind?: FailureKind; message: string };
+export type Outcome = { status: CheckStatus; failureKind?: FailureKind; message: string };
 
-async function run(
+export async function run(
   id: CheckId,
   label: string,
   secrets: (string | undefined)[],
   body: () => Promise<Outcome>,
+  severity: Severity = "critical",
 ): Promise<CheckResult> {
   const start = Date.now();
   const ranAt = new Date().toISOString();
@@ -28,7 +29,7 @@ async function run(
   return {
     id,
     label,
-    severity: "critical",
+    severity,
     status: o.status,
     ...(o.failureKind ? { failureKind: o.failureKind } : {}),
     message: scrub(o.message, secrets),
