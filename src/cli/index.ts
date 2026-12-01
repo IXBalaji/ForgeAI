@@ -53,6 +53,9 @@ const { runOrchestratorCycle } = await import("../orchestrator/graph.js");
 const { initObservability, withSpan } = await import("../integrations/observability.js");
 const { db } = await import("../db/client.js");
 const { iterationCycles } = await import("../db/schema.js");
+const { eq, and, isNull } = await import("drizzle-orm");
+const { criticalGate } = await import("../diagnostics/gate.js");
+const { formatCycleFailedSentinel } = await import("../orchestrator/failure-category.js");
 
 const tracker = getTrackerProvider();
 const vcs = getVcsProvider();
@@ -64,7 +67,25 @@ program.name("a11y-agents").description("Autonomous accessibility remediation ag
 // calls — this is what "any agent runs independently" means in practice (§01/§02
 // of the architecture doc): the graph is a convenience, not a dependency.
 
-program.hook("preAction", async () => {
+program.hook("preAction", async (_thisCommand, actionCommand) => {
+  // Diagnostics gate runs before anything else (including observability).
+  const gate = await criticalGate(actionCommand.name());
+  if (!gate.allowed) {
+    logger.error("cli", gate.reason);
+    console.log(formatCycleFailedSentinel("diagnostics", gate.reason));
+    const cycleId = actionCommand.opts().cycleId as string | undefined;
+    if (cycleId) {
+      try {
+        await db
+          .update(iterationCycles)
+          .set({ endedAt: new Date() })
+          .where(and(eq(iterationCycles.id, cycleId), isNull(iterationCycles.endedAt)));
+      } catch (closeErr) {
+        logger.warn("cli", "Could not close the cycle row after a diagnostics failure", closeErr);
+      }
+    }
+    process.exit(1);
+  }
   await initObservability();
 });
 
