@@ -95,4 +95,67 @@ describe("runDiagnostics", () => {
     expect(maybeSendAlert).toHaveBeenCalledTimes(1);
     expect(b).toEqual(a);
   });
+
+  it("an unwritable DIAGNOSTICS_DIR does not throw and still blocks on a failed critical", async () => {
+    const file = path.join(process.env.DIAGNOSTICS_DIR!, "afile");
+    fs.writeFileSync(file, "x");
+    process.env.DIAGNOSTICS_DIR = path.join(file, "sub");
+    behavior.jira = async () => mk("jira", "critical", "failed");
+    const r = await runDiagnostics();
+    expect(r.blocked).toBe(true);
+    process.env.DIAGNOSTICS_DIR = path.join(file, "sub");
+    behavior.jira = async () => mk("jira", "critical", "ok");
+    expect((await runDiagnostics({ scope: "critical" })).blocked).toBe(false);
+  });
+
+  describe("lock loser", () => {
+    const lockOpts = { staleMs: 60_000, waitMs: 3000, pollMs: 10 };
+    const lockFile = () => path.join(process.env.DIAGNOSTICS_DIR!, "run.lock");
+    const full = (ranAt: string, over: Partial<Record<CheckId, CheckResult["status"]>> = {}) => ({
+      results: [
+        ...(["jira", "github", "anthropic"] as CheckId[]).map((id) => ({ ...mk(id, "critical", over[id] ?? "ok"), ranAt })),
+        ...(["smtp", "langsmith", "slack"] as CheckId[]).map((id) => ({ ...mk(id, "optional", over[id] ?? "ok"), ranAt })),
+      ],
+      blocked: false,
+      warnings: [],
+      ranAt,
+    });
+    function holderReleases(afterMs: number, cache: ReturnType<typeof full> | null) {
+      fs.writeFileSync(lockFile(), "99999999 1");
+      setTimeout(() => {
+        if (cache) writeReport(cache);
+        fs.unlinkSync(lockFile());
+      }, afterMs);
+    }
+
+    it("reuses a cache the holder wrote after we started", async () => {
+      holderReleases(60, full(new Date(Date.now() + 5000).toISOString()));
+      const r = await runDiagnostics({ lockOpts });
+      expect(calls).toEqual([]);
+      expect(r.results).toHaveLength(6);
+    });
+    it("runs the checks itself when the cache is older than the call", async () => {
+      holderReleases(60, full("2020-01-01T00:00:00.000Z"));
+      await runDiagnostics({ lockOpts });
+      expect(calls.sort()).toEqual(["anthropic", "github", "jira", "langsmith", "slack", "smtp"]);
+    });
+    it("runs the checks itself when there is no cache (R6)", async () => {
+      holderReleases(60, null);
+      await runDiagnostics({ lockOpts });
+      expect(calls).toHaveLength(6);
+    });
+    it("runs the checks itself when a fresh cache lacks the requested scope entries", async () => {
+      const partial = full(new Date(Date.now() + 5000).toISOString());
+      partial.results = partial.results.filter((x) => x.id !== "anthropic");
+      holderReleases(60, partial);
+      await runDiagnostics({ scope: "critical", lockOpts });
+      expect(calls.sort()).toEqual(["anthropic", "github", "jira"]);
+    });
+    it("runs the checks itself when the wait times out on a live lock", async () => {
+      fs.writeFileSync(lockFile(), "99999999 1");
+      writeReport(full("2020-01-01T00:00:00.000Z"));
+      await runDiagnostics({ lockOpts: { staleMs: 60_000, waitMs: 80, pollMs: 10 } });
+      expect(calls).toHaveLength(6);
+    });
+  });
 });

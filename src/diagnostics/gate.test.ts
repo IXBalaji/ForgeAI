@@ -18,7 +18,9 @@ function report(results: CheckResult[]): DiagnosticsReport {
   };
 }
 
-beforeEach(() => runDiagnostics.mockReset());
+beforeEach(() => {
+  runDiagnostics.mockReset();
+});
 
 describe("criticalGate", () => {
   it("ungated set is exactly scan:rules and cost-report", () => {
@@ -65,5 +67,12 @@ describe("criticalGate", () => {
     expect(res.reason).toContain("GITHUB");
     expect(res.reason).toContain("unreachable");
     expect(res.reason).not.toContain("ANTHROPIC");
+  });
+
+  it("fails open when diagnostics itself throws unexpectedly", async () => {
+    runDiagnostics.mockImplementation(() => {
+      throw new Error("EACCES: infra down");
+    });
+    expect(await criticalGate("scan")).toEqual({ allowed: true });
   });
 });

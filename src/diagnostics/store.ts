@@ -8,7 +8,9 @@ export interface AlertState {
 }
 
 export function diagnosticsDir(): string {
-  return process.env.DIAGNOSTICS_DIR || path.join(process.cwd(), "logger", "diagnostics");
+  const dir = process.env.DIAGNOSTICS_DIR;
+  // A relative override is relative to the cwd (the repo root for the CLI).
+  return dir ? path.resolve(process.cwd(), dir) : path.join(process.cwd(), "logger", "diagnostics");
 }
 
 const REPORT_FILE = "latest.json";
@@ -74,7 +76,10 @@ export function writeAlertState(s: AlertState | null): void {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-function tryAcquire(lockPath: string): boolean {
+type Acquire = "acquired" | "held" | "error";
+
+/** "error" = anything other than "already exists" (EACCES, ENOENT, ...): the lock is unusable. */
+function tryAcquire(lockPath: string): Acquire {
   try {
     const fd = fs.openSync(lockPath, "wx");
     try {
@@ -82,9 +87,17 @@ function tryAcquire(lockPath: string): boolean {
     } finally {
       fs.closeSync(fd);
     }
-    return true;
+    return "acquired";
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === "EEXIST" ? "held" : "error";
+  }
+}
+
+function readLockOwner(lockPath: string): string | null {
+  try {
+    return fs.readFileSync(lockPath, "utf8");
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -96,14 +109,35 @@ function isStale(lockPath: string, staleMs: number): boolean {
   }
 }
 
-function removeLock(lockPath: string): void {
+/** Unlink the lock only if it still holds our pid (it may have been taken over). */
+function removeOwnLock(lockPath: string): void {
   try {
+    const owner = readLockOwner(lockPath);
+    if (owner !== null && owner.split(" ")[0] !== String(process.pid)) return;
     fs.unlinkSync(lockPath);
   } catch {
     /* already gone */
   }
 }
 
+/** Remove a lock observed as stale, unless it changed hands since we looked. */
+function removeStaleLock(lockPath: string, seen: string | null, staleMs: number): void {
+  try {
+    if (readLockOwner(lockPath) !== seen || !isStale(lockPath, staleMs)) return;
+    fs.unlinkSync(lockPath);
+  } catch {
+    /* already gone */
+  }
+}
+
+/**
+ * Run `fn` under a cross-process lock. Returns `{ran:false}` when another
+ * process held the lock and released it while we waited (caller may reuse its
+ * cache) or the wait timed out. A lock that goes stale while we wait is taken
+ * over. If the lock cannot be used at all (directory not creatable, EACCES on
+ * the lock file), `fn` runs WITHOUT the lock: diagnostics infrastructure
+ * problems must not stop the gate from checking credentials.
+ */
 export async function withRunLock<T>(
   fn: () => Promise<T>,
   opts: { staleMs?: number; waitMs?: number; pollMs?: number } = {},
@@ -111,28 +145,32 @@ export async function withRunLock<T>(
   const staleMs = opts.staleMs ?? 60_000;
   const waitMs = opts.waitMs ?? 60_000;
   const pollMs = opts.pollMs ?? 250;
-  fs.mkdirSync(diagnosticsDir(), { recursive: true });
   const lockPath = path.join(diagnosticsDir(), LOCK_FILE);
-
-  let acquired = tryAcquire(lockPath);
-  if (!acquired && isStale(lockPath, staleMs)) {
-    removeLock(lockPath);
-    acquired = tryAcquire(lockPath);
+  try {
+    fs.mkdirSync(diagnosticsDir(), { recursive: true });
+  } catch {
+    return { ran: true, value: await fn() };
   }
 
-  if (!acquired) {
-    // Someone else is running: wait for release, then let the caller reuse the cache.
-    const deadline = Date.now() + waitMs;
-    while (fs.existsSync(lockPath) && Date.now() < deadline) {
-      if (isStale(lockPath, staleMs)) break;
-      await sleep(pollMs);
+  const deadline = Date.now() + waitMs;
+  let state = tryAcquire(lockPath);
+  while (state === "held") {
+    const seen = readLockOwner(lockPath);
+    if (isStale(lockPath, staleMs)) {
+      removeStaleLock(lockPath, seen, staleMs);
+      state = tryAcquire(lockPath);
+      continue;
     }
-    return { ran: false };
+    // Released while we waited, or the wait ran out: let the caller decide.
+    if (seen === null || Date.now() >= deadline) return { ran: false };
+    await sleep(pollMs);
+    if (!fs.existsSync(lockPath)) return { ran: false };
   }
+  if (state === "error") return { ran: true, value: await fn() };
 
   try {
     return { ran: true, value: await fn() };
   } finally {
-    removeLock(lockPath);
+    removeOwnLock(lockPath);
   }
 }

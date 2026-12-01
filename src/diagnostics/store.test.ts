@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -91,5 +91,59 @@ describe("withRunLock", () => {
       }, opts),
     ).rejects.toThrow("x");
     expect(fs.existsSync(path.join(dir, "run.lock"))).toBe(false);
+  });
+  it("a waiter takes over a lock that goes stale instead of returning ran:false", async () => {
+    const lock = path.join(dir, "run.lock");
+    fs.writeFileSync(lock, "99999999 1"); // another (dead) owner, fresh mtime
+    const fn = vi.fn(async () => 5);
+    const r = await withRunLock(fn, { staleMs: 150, waitMs: 3000, pollMs: 10 });
+    expect(r).toEqual({ ran: true, value: 5 });
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(lock)).toBe(false);
+  });
+  it("returns ran:false when a live holder releases while we wait", async () => {
+    const lock = path.join(dir, "run.lock");
+    fs.writeFileSync(lock, "99999999 1");
+    setTimeout(() => fs.unlinkSync(lock), 60);
+    const fn = vi.fn(async () => 1);
+    expect(await withRunLock(fn, { staleMs: 5000, waitMs: 3000, pollMs: 10 })).toEqual({ ran: false });
+    expect(fn).not.toHaveBeenCalled();
+  });
+  it("writes our pid into the lock and does not delete a lock now owned by another pid", async () => {
+    const lock = path.join(dir, "run.lock");
+    await withRunLock(async () => {
+      expect(fs.readFileSync(lock, "utf8").split(" ")[0]).toBe(String(process.pid));
+      fs.writeFileSync(lock, "99999999 1"); // someone took it over
+    }, opts);
+    expect(fs.readFileSync(lock, "utf8")).toBe("99999999 1");
+  });
+  it("runs fn once, without the lock, on a non-EEXIST lock error (e.g. EACCES)", async () => {
+    const spy = vi.spyOn(fs, "openSync").mockImplementation(() => {
+      throw Object.assign(new Error("denied"), { code: "EACCES" });
+    });
+    try {
+      const fn = vi.fn(async () => 3);
+      expect(await withRunLock(fn, opts)).toEqual({ ran: true, value: 3 });
+      expect(fn).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+  it("runs fn once when the diagnostics dir cannot be created", async () => {
+    const file = path.join(dir, "afile");
+    fs.writeFileSync(file, "x");
+    process.env.DIAGNOSTICS_DIR = path.join(file, "sub");
+    const fn = vi.fn(async () => 9);
+    expect(await withRunLock(fn, opts)).toEqual({ ran: true, value: 9 });
+    expect(fn).toHaveBeenCalledTimes(1);
+    expect(readReport()).toBeNull();
+  });
+});
+
+describe("diagnosticsDir", () => {
+  it("resolves a relative DIAGNOSTICS_DIR against the cwd", async () => {
+    process.env.DIAGNOSTICS_DIR = path.join("rel", "x");
+    const { diagnosticsDir } = await import("./store.js");
+    expect(diagnosticsDir()).toBe(path.resolve(process.cwd(), "rel", "x"));
   });
 });

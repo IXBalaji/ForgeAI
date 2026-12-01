@@ -69,7 +69,14 @@ program.name("a11y-agents").description("Autonomous accessibility remediation ag
 
 program.hook("preAction", async (_thisCommand, actionCommand) => {
   // Diagnostics gate runs before anything else (including observability).
-  const gate = await criticalGate(actionCommand.name());
+  let gate: Awaited<ReturnType<typeof criticalGate>>;
+  try {
+    gate = await criticalGate(actionCommand.name());
+  } catch (err) {
+    // Unexpected diagnostics failure: fail open, like the web start gate.
+    logger.warn("cli", "Diagnostics gate failed unexpectedly; continuing", err);
+    gate = { allowed: true };
+  }
   if (!gate.allowed) {
     logger.error("cli", gate.reason);
     console.log(formatCycleFailedSentinel("diagnostics", gate.reason));
