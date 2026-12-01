@@ -3,6 +3,9 @@ import {
   formatCheckedAgo,
   formatFailureLine,
   formatResultLine,
+  parseTestAlertChannels,
+  describeTestAlert,
+  toTestAlertChannels,
   type CheckResult,
   type DiagnosticsReport,
 } from "./diagnostics-shared";
@@ -59,5 +62,32 @@ describe("formatCheckedAgo", () => {
   });
   it("handles invalid dates", () => {
     expect(formatCheckedAgo(at("nope"), now)).toBe("at an unknown time");
+  });
+});
+
+describe("test alert channels", () => {
+  it("parses the CLI result line", () => {
+    const out = 'Test alert email sent.\nTEST_ALERT_RESULT {"email":true,"slack":null}\n';
+    expect(parseTestAlertChannels(out)).toEqual({ email: true, slack: null });
+    expect(parseTestAlertChannels('TEST_ALERT_RESULT {"email":false,"slack":true}')).toEqual({ email: false, slack: true });
+  });
+  it("returns null for missing or malformed output", () => {
+    expect(parseTestAlertChannels(undefined)).toBeNull();
+    expect(parseTestAlertChannels("nothing here")).toBeNull();
+    expect(parseTestAlertChannels("TEST_ALERT_RESULT {nope")).toBeNull();
+    expect(parseTestAlertChannels('TEST_ALERT_RESULT {"email":"yes","slack":null}')).toBeNull();
+  });
+  it("describes which channels were reached", () => {
+    expect(describeTestAlert({ email: true, slack: null })).toBe("Test alert delivered: email delivered, Slack not configured.");
+    expect(describeTestAlert({ email: false, slack: true })).toBe("Test alert delivered: email not delivered, Slack delivered.");
+    expect(describeTestAlert({ email: false, slack: false })).toBe("Test alert not delivered: email not delivered, Slack not delivered.");
+  });
+});
+
+describe("toTestAlertChannels", () => {
+  it("validates untrusted input", () => {
+    expect(toTestAlertChannels({ email: true, slack: null })).toEqual({ email: true, slack: null });
+    expect(toTestAlertChannels(undefined)).toBeNull();
+    expect(toTestAlertChannels({ email: 1 })).toBeNull();
   });
 });

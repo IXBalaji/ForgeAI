@@ -2,6 +2,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "dotenv";
 
+export type EnvMap = Record<string, string | undefined>;
+
 /**
  * Merge freshly parsed .env contents over a base environment. File values win,
  * so a credential rotated in .env after the web server started is used by the
@@ -9,9 +11,9 @@ import { parse } from "dotenv";
  * never logged.
  */
 export function buildChildEnv(
-  base: NodeJS.ProcessEnv,
+  base: EnvMap,
   envFileContents: string | null | undefined,
-): NodeJS.ProcessEnv {
+): EnvMap {
   if (!envFileContents) return { ...base };
   let parsed: Record<string, string>;
   try {
@@ -23,7 +25,7 @@ export function buildChildEnv(
 }
 
 /** Read `<repoRoot>/.env` (tolerating a missing/unreadable file) and merge it over `base`. */
-export function loadChildEnv(repoRoot: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function loadChildEnv(repoRoot: string, base: EnvMap = process.env): EnvMap {
   let contents: string | null = null;
   try {
     contents = readFileSync(join(repoRoot, ".env"), "utf8");

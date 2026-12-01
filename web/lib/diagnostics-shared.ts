@@ -74,3 +74,40 @@ export function formatCheckedAgo(report: DiagnosticsReport, now: number = Date.n
   const days = Math.floor(hours / 24);
   return `${days} day${days === 1 ? "" : "s"} ago`;
 }
+
+// --- Test alert ------------------------------------------------------------
+export interface TestAlertChannels {
+  email: boolean;
+  /** null when Slack is not configured. */
+  slack: boolean | null;
+}
+
+/** Parse the CLI's `TEST_ALERT_RESULT {...}` stdout line; null if absent or malformed. */
+export function parseTestAlertChannels(stdout: string | undefined): TestAlertChannels | null {
+  if (!stdout) return null;
+  const line = stdout.split(/\r?\n/).find((l) => l.startsWith("TEST_ALERT_RESULT "));
+  if (!line) return null;
+  try {
+    return toTestAlertChannels(JSON.parse(line.slice("TEST_ALERT_RESULT ".length)));
+  } catch {
+    return null;
+  }
+}
+
+/** Validate an untrusted value as TestAlertChannels. */
+export function toTestAlertChannels(value: unknown): TestAlertChannels | null {
+  if (!value || typeof value !== "object") return null;
+  const v = value as Partial<TestAlertChannels>;
+  if (typeof v.email !== "boolean") return null;
+  if (v.slack !== null && typeof v.slack !== "boolean") return null;
+  return { email: v.email, slack: v.slack };
+}
+
+/** Human summary of which channels a test alert reached. */
+export function describeTestAlert(c: TestAlertChannels): string {
+  const email = c.email ? "email delivered" : "email not delivered";
+  const slack = c.slack === null ? "Slack not configured" : c.slack ? "Slack delivered" : "Slack not delivered";
+  return c.email || c.slack === true
+    ? `Test alert delivered: ${email}, ${slack}.`
+    : `Test alert not delivered: ${email}, ${slack}.`;
+}

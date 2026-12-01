@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { isSameOrigin, runDiagnosticsCli } from "@/lib/diagnostics";
+import { isSameOrigin, parseTestAlertChannels, runDiagnosticsCli } from "@/lib/diagnostics";
 
 export const dynamic = "force-dynamic";
 
@@ -20,11 +20,15 @@ export async function POST(request: Request) {
   }
   lastCallAt = now;
 
-  const outcome = await runDiagnosticsCli(["--test-alert"]);
+  const outcome = await runDiagnosticsCli(["--test-alert"], undefined, { captureStdout: true });
   if ("error" in outcome) {
     return NextResponse.json({ error: outcome.error }, { status: 500 });
   }
-  if (outcome.exitCode === 0) return NextResponse.json({ sent: true });
-  if (outcome.exitCode === 2) return NextResponse.json({ sent: false });
-  return NextResponse.json({ error: "Test alert failed" }, { status: 500 });
+  if (outcome.exitCode !== 0 && outcome.exitCode !== 2) {
+    return NextResponse.json({ error: "Test alert failed" }, { status: 500 });
+  }
+  // Prefer the CLI's per-channel result; fall back to the exit code alone.
+  const channels = parseTestAlertChannels(outcome.stdout);
+  const sent = channels ? channels.email || channels.slack === true : outcome.exitCode === 0;
+  return NextResponse.json(channels ? { sent, channels } : { sent });
 }

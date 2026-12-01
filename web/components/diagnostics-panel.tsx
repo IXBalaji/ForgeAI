@@ -2,8 +2,10 @@
 
 import { useEffect, useState } from "react";
 import {
+  describeTestAlert,
   formatCheckedAgo,
   isStale,
+  toTestAlertChannels,
   type CheckResult,
   type DiagnosticsReport,
 } from "@/lib/diagnostics-shared";
@@ -81,10 +83,13 @@ export function DiagnosticsPanel() {
         });
       } else if (!res.ok) {
         setMessage({ type: "error", text: "Test alert failed." });
-      } else if (data?.sent) {
-        setMessage({ type: "success", text: "Test alert sent." });
       } else {
-        setMessage({ type: "error", text: "Test alert: email not sent." });
+        const channels = toTestAlertChannels(data?.channels);
+        if (data?.sent) {
+          setMessage({ type: "success", text: channels ? describeTestAlert(channels) : "Test alert sent." });
+        } else {
+          setMessage({ type: "error", text: channels ? describeTestAlert(channels) : "Test alert not delivered." });
+        }
       }
     } catch {
       setMessage({ type: "error", text: "Test alert failed." });
