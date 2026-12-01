@@ -5,7 +5,7 @@
 
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 import type { CheckResult, DiagnosticsReport } from "./diagnostics-shared";
 import { getBlockingFailures } from "./diagnostics-shared";
@@ -19,7 +19,10 @@ function repoRoot(): string {
 }
 
 function diagnosticsDir(): string {
-  return process.env.DIAGNOSTICS_DIR || join(repoRoot(), "logger", "diagnostics");
+  const dir = process.env.DIAGNOSTICS_DIR;
+  if (!dir) return join(repoRoot(), "logger", "diagnostics");
+  // A relative override is relative to the repo root (the CLI's cwd), not web/.
+  return isAbsolute(dir) ? dir : resolve(repoRoot(), dir);
 }
 
 export function readCachedReport(): DiagnosticsReport | null {
@@ -28,19 +31,32 @@ export function readCachedReport(): DiagnosticsReport | null {
     if (!text.trim()) return null;
     const data = JSON.parse(text) as Partial<DiagnosticsReport> | null;
     if (!data || typeof data !== "object" || !Array.isArray(data.results)) return null;
-    return data as DiagnosticsReport;
+    // Keep only well-formed entries so a bad one can never throw in consumers.
+    const results = data.results.filter(
+      (r): r is CheckResult =>
+        !!r &&
+        typeof r === "object" &&
+        typeof (r as CheckResult).id === "string" &&
+        typeof (r as CheckResult).severity === "string" &&
+        typeof (r as CheckResult).status === "string",
+    );
+    return { ...(data as DiagnosticsReport), results };
   } catch {
     return null;
   }
 }
 
+export type CliOutcome = { exitCode: number; stdout?: string } | { error: string };
+
 export function runDiagnosticsCli(
   args: string[],
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
-): Promise<{ exitCode: number } | { error: string }> {
+  opts: { captureStdout?: boolean } = {},
+): Promise<CliOutcome> {
   return new Promise((resolvePromise) => {
     let settled = false;
-    const done = (v: { exitCode: number } | { error: string }) => {
+    let stdout = "";
+    const done = (v: CliOutcome) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -61,10 +77,22 @@ export function runDiagnosticsCli(
       child = spawn(
         process.execPath,
         [join(root, "node_modules", "tsx", "dist", "cli.mjs"), join(root, "src", "diagnostics", "cli.ts"), ...args],
-        { cwd: root, stdio: "ignore", windowsHide: true, env: { ...process.env } },
+        {
+          cwd: root,
+          stdio: opts.captureStdout ? ["ignore", "pipe", "ignore"] : "ignore",
+          windowsHide: true,
+          env: { ...process.env },
+        },
       );
+      if (opts.captureStdout) {
+        child.stdout?.on("data", (chunk: Buffer) => {
+          if (stdout.length < 65_536) stdout += chunk.toString("utf8");
+        });
+      }
       child.on("error", () => done({ error: "Failed to start diagnostics process" }));
-      child.on("close", (code) => done({ exitCode: code ?? 1 }));
+      child.on("close", (code) =>
+        done(opts.captureStdout ? { exitCode: code ?? 1, stdout } : { exitCode: code ?? 1 }),
+      );
     } catch {
       done({ error: "Failed to start diagnostics process" });
     }
@@ -74,9 +102,18 @@ export function runDiagnosticsCli(
 export async function evaluateStartGate(
   run: typeof runDiagnosticsCli = runDiagnosticsCli,
 ): Promise<{ allowed: true } | { allowed: false; failures: CheckResult[] }> {
+  const startedAt = Date.now();
   const outcome = await run(["--critical-only"]);
   if ("error" in outcome || outcome.exitCode !== 0) {
     const why = "error" in outcome ? outcome.error : `exit code ${outcome.exitCode}`;
+    // The CLI may have finished its gate (and written a fresh report) before it
+    // timed out or failed later, e.g. while delivering an alert. A report newer
+    // than this gate's start is authoritative; an older one is not.
+    const fresh = readCachedReport();
+    if (fresh && Date.parse(fresh.ranAt) >= startedAt) {
+      const failures = getBlockingFailures(fresh);
+      return failures.length > 0 ? { allowed: false, failures } : { allowed: true };
+    }
     console.warn(`[diagnostics] start gate failing open: diagnostics did not run (${why})`);
     return { allowed: true };
   }
@@ -119,7 +156,8 @@ export function createRunGuard(opts: {
     if (lastFinishedAt !== null && now() - lastFinishedAt < minInterval) return { skipped: true };
     inFlight = (async (): Promise<RunOutcome> => {
       try {
-        const out = await opts.run();
+        // Promise.resolve().then so a synchronous throw is caught like a rejection.
+        const out = await Promise.resolve().then(opts.run);
         if ("exitCode" in out && out.exitCode === 0) lastFinishedAt = now();
         return out;
       } catch {

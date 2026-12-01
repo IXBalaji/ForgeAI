@@ -31,6 +31,8 @@ function report(results: CheckResult[], ranAt = new Date().toISOString()): Diagn
   return { results, blocked: false, warnings: [], ranAt };
 }
 
+const OLD = "2020-01-01T00:00:00.000Z";
+
 describe("getBlockingFailures / getWarnings", () => {
   const r = report([
     result({ id: "jira", status: "failed", failureKind: "auth" }),
@@ -82,6 +84,33 @@ describe("readCachedReport", () => {
     fs.writeFileSync(path.join(dir, "latest.json"), JSON.stringify(r));
     expect(readCachedReport()).toEqual(r);
   });
+  it("drops malformed result entries so consumers cannot throw", () => {
+    const good = result({ id: "github", status: "failed" });
+    fs.writeFileSync(
+      path.join(dir, "latest.json"),
+      JSON.stringify({ ...report([]), results: [null, "garbage", { id: 1 }, { id: "jira" }, good, 5] }),
+    );
+    const r = readCachedReport();
+    expect(r?.results).toEqual([good]);
+    expect(() => getWarnings(r)).not.toThrow();
+    expect(() => getBlockingFailures(r)).not.toThrow();
+  });
+  it("resolves a relative DIAGNOSTICS_DIR against the repo root, not web/", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "diag-root-"));
+    const prevRoot = process.env.ORCHESTRATOR_REPO_ROOT;
+    try {
+      fs.mkdirSync(path.join(root, "rel", "d"), { recursive: true });
+      const r = report([result({})]);
+      fs.writeFileSync(path.join(root, "rel", "d", "latest.json"), JSON.stringify(r));
+      process.env.ORCHESTRATOR_REPO_ROOT = root;
+      process.env.DIAGNOSTICS_DIR = path.join("rel", "d");
+      expect(readCachedReport()).toEqual(r);
+    } finally {
+      if (prevRoot === undefined) delete process.env.ORCHESTRATOR_REPO_ROOT;
+      else process.env.ORCHESTRATOR_REPO_ROOT = prevRoot;
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
   it("returns null when missing", () => expect(readCachedReport()).toBeNull());
   it("returns null for invalid JSON", () => {
     fs.writeFileSync(path.join(dir, "latest.json"), "{nope");
@@ -122,13 +151,13 @@ describe("evaluateStartGate", () => {
     expect(await evaluateStartGate(async () => ({ exitCode: 0 }))).toEqual({ allowed: true });
   });
   it("fails open with a warning on CLI error, ignoring an older blocked cache", async () => {
-    write(report([result({ status: "failed" })]));
+    write(report([result({ status: "failed" })], OLD));
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     expect(await evaluateStartGate(async () => ({ error: "boom" }))).toEqual({ allowed: true });
     expect(warn).toHaveBeenCalled();
   });
   it("fails open on non-zero exit", async () => {
-    write(report([result({ status: "failed" })]));
+    write(report([result({ status: "failed" })], OLD));
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     expect(await evaluateStartGate(async () => ({ exitCode: 1 }))).toEqual({ allowed: true });
     expect(warn).toHaveBeenCalled();
@@ -136,6 +165,34 @@ describe("evaluateStartGate", () => {
   it("fails open with a warning when no report is readable", async () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     expect(await evaluateStartGate(async () => ({ exitCode: 0 }))).toEqual({ allowed: true });
+    expect(warn).toHaveBeenCalled();
+  });
+  it("a fresh blocked cache after a timeout still blocks", async () => {
+    const run = vi.fn(async () => {
+      write(report([result({ id: "jira", status: "failed" })], new Date(Date.now() + 1000).toISOString()));
+      return { error: "Diagnostics timed out" };
+    });
+    const gate = await evaluateStartGate(run);
+    expect(gate.allowed).toBe(false);
+  });
+  it("a fresh blocked cache after a non-zero exit still blocks", async () => {
+    const run = vi.fn(async () => {
+      write(report([result({ id: "jira", status: "failed" })], new Date(Date.now() + 1000).toISOString()));
+      return { exitCode: 1 };
+    });
+    expect((await evaluateStartGate(run)).allowed).toBe(false);
+  });
+  it("a fresh healthy cache after a timeout allows", async () => {
+    const run = vi.fn(async () => {
+      write(report([result({ status: "ok" })], new Date(Date.now() + 1000).toISOString()));
+      return { error: "Diagnostics timed out" };
+    });
+    expect(await evaluateStartGate(run)).toEqual({ allowed: true });
+  });
+  it("a stale blocked cache after a timeout allows and warns", async () => {
+    write(report([result({ status: "failed" })], OLD));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(await evaluateStartGate(async () => ({ error: "Diagnostics timed out" }))).toEqual({ allowed: true });
     expect(warn).toHaveBeenCalled();
   });
   it("allows when only optional checks failed", async () => {
@@ -158,6 +215,7 @@ describe("createRunGuard", () => {
     const guard = createRunGuard({ run, now: () => 0 });
     const a = guard();
     const b = guard();
+    await Promise.resolve(); // run is now started on a microtask
     release({ exitCode: 0 });
     expect(await a).toEqual({ exitCode: 0 });
     expect(await b).toEqual({ exitCode: 0 });
@@ -174,6 +232,17 @@ describe("createRunGuard", () => {
     t += 2000;
     expect(await guard()).toEqual({ exitCode: 0 });
     expect(run).toHaveBeenCalledTimes(2);
+  });
+  it("a synchronous throw from run does not poison the guard", async () => {
+    const run = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        throw new Error("sync");
+      })
+      .mockResolvedValueOnce({ exitCode: 0 });
+    const guard = createRunGuard({ run: run as never, now: () => 0 });
+    expect(await guard()).toEqual({ error: "Diagnostics run failed" });
+    expect(await guard()).toEqual({ exitCode: 0 });
   });
   it("a failed run does not poison the guard", async () => {
     const run = vi

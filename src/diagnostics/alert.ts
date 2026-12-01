@@ -5,11 +5,26 @@ import type { CheckResult, DiagnosticsReport } from "./types.js";
 import { readAlertState, writeAlertState } from "./store.js";
 
 const DEDUPE_MS = 24 * 60 * 60 * 1000;
+/** Upper bound for one email attempt; the transporter itself has no timeout. */
+export const EMAIL_TIMEOUT_MS = 20_000;
+
+/** Resolve with fn()'s value, or `false` if it does not settle in time. Timer is always cleared. */
+async function withTimeout(fn: () => Promise<boolean>, ms: number): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<boolean>((resolve) => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  try {
+    return await Promise.race([fn(), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export type AlertOutcome = "sent" | "fallback" | "skipped" | "cleared" | "none";
 
 function failedCritical(report: DiagnosticsReport): CheckResult[] {
-  return report.results.filter((r) => r.severity === "critical" && r.status !== "ok");
+  return report.results.filter((r) => r.severity === "critical" && r.status === "failed");
 }
 
 export function signatureOf(report: DiagnosticsReport): string | null {
@@ -71,13 +86,15 @@ export async function maybeSendAlert(report: DiagnosticsReport, now: number = Da
 
     if (state && state.signature === signature) {
       const sentAt = Date.parse(state.sentAt);
-      if (Number.isFinite(sentAt) && now - sentAt < DEDUPE_MS) return "skipped";
+      const age = now - sentAt;
+      // A sentAt in the future (clock change, bad file) counts as expired.
+      if (Number.isFinite(sentAt) && age >= 0 && age < DEDUPE_MS) return "skipped";
     }
 
     const { subject, body } = buildAlert(report);
     let emailed = false;
     try {
-      emailed = await sendErrorAlertEmail(subject, body);
+      emailed = await withTimeout(() => sendErrorAlertEmail(subject, body), EMAIL_TIMEOUT_MS);
     } catch (err) {
       logger.error("diagnostics", `Alert email failed: ${err instanceof Error ? redactSecrets(err.message) : "unknown error"}`);
     }
@@ -102,9 +119,28 @@ export async function maybeSendAlert(report: DiagnosticsReport, now: number = Da
   }
 }
 
-export async function sendTestAlert(): Promise<boolean> {
-  return sendEmail(
-    "[TEST] ForgeAI diagnostics test alert",
-    "This is a test alert from ForgeAI system diagnostics. No action is needed.",
-  );
+export interface TestAlertResult {
+  email: boolean;
+  /** null when SLACK_WEBHOOK_URL is unset. */
+  slack: boolean | null;
+}
+
+export async function sendTestAlert(): Promise<TestAlertResult> {
+  let email = false;
+  try {
+    email = await withTimeout(
+      () =>
+        sendEmail(
+          "[TEST] ForgeAI diagnostics test alert",
+          "This is a test alert from ForgeAI system diagnostics. No action is needed.",
+        ),
+      EMAIL_TIMEOUT_MS,
+    );
+  } catch (err) {
+    logger.error("diagnostics", `Test alert email failed: ${err instanceof Error ? redactSecrets(err.message) : "unknown error"}`);
+  }
+  const slack = process.env.SLACK_WEBHOOK_URL
+    ? await postSlack("[TEST] ForgeAI diagnostics test alert. No action is needed.")
+    : null;
+  return { email, slack };
 }

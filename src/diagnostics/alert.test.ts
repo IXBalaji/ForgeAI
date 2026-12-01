@@ -163,11 +163,51 @@ describe("maybeSendAlert", () => {
   });
 });
 
+describe("email timeout (I1)", () => {
+  it("caps email at ~20s, treats it as not delivered and falls back to Slack", async () => {
+    vi.useFakeTimers();
+    try {
+      sendErrorAlertEmail.mockReset().mockImplementation(() => new Promise(() => {}));
+      const p = maybeSendAlert(blockedReport(), Date.now());
+      await vi.advanceTimersByTimeAsync(21_000);
+      expect(await p).toBe("fallback");
+      expect(notifySlack).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("dedupe edge cases (M1)", () => {
+  it("treats a sentAt in the future as expired", async () => {
+    const now = Date.now();
+    await maybeSendAlert(blockedReport(), now + 2 * HOUR);
+    expect(sendErrorAlertEmail).toHaveBeenCalledTimes(1);
+    await maybeSendAlert(blockedReport(), now);
+    expect(sendErrorAlertEmail).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe("sendTestAlert", () => {
-  it("sends a [TEST] email and returns its boolean", async () => {
-    expect(await sendTestAlert()).toBe(true);
-    expect(sendEmail.mock.calls[0][0]).toBe("[TEST] ForgeAI diagnostics test alert");
+  it("reports email true and slack null when Slack is not configured", async () => {
+    delete process.env.SLACK_WEBHOOK_URL;
+    expect(await sendTestAlert()).toEqual({ email: true, slack: null });
+    expect(sendEmail.mock.calls[0][0]).toContain("[TEST]");
+    expect(notifySlack).not.toHaveBeenCalled();
     sendEmail.mockResolvedValue(false);
-    expect(await sendTestAlert()).toBe(false);
+    expect(await sendTestAlert()).toEqual({ email: false, slack: null });
+  });
+  it("posts a [TEST] Slack line when configured; true only on real delivery", async () => {
+    process.env.SLACK_WEBHOOK_URL = "https://hooks.example/x";
+    try {
+      expect(await sendTestAlert()).toEqual({ email: true, slack: true });
+      expect(String(notifySlack.mock.calls[0][0])).toContain("[TEST]");
+      notifySlack.mockResolvedValue(false);
+      expect((await sendTestAlert()).slack).toBe(false);
+      notifySlack.mockRejectedValue(new Error("x"));
+      expect((await sendTestAlert()).slack).toBe(false);
+    } finally {
+      delete process.env.SLACK_WEBHOOK_URL;
+    }
   });
 });
