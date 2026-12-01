@@ -43,10 +43,10 @@ export interface EmailAttachment {
  * always logged and swallowed here (never thrown) — callers in the
  * orchestrator must never let an email problem fail the main workflow.
  */
-export async function sendEmail(subject: string, text: string, html?: string, attachments?: EmailAttachment[]): Promise<void> {
+export async function sendEmail(subject: string, text: string, html?: string, attachments?: EmailAttachment[]): Promise<boolean> {
   if (!transporter) {
     logger.warn("email", "SMTP not configured — report was not emailed.");
-    return;
+    return false;
   }
 
   const recipients = EMAIL_TO!.split(",").map((a) => a.trim());
@@ -70,6 +70,7 @@ export async function sendEmail(subject: string, text: string, html?: string, at
       { retries: 3, delayMs: 2000, backoff: "exponential", label: `email "${subject}"` },
     );
     logger.info(`email`, `Report sent successfully — messageId: ${info.messageId}`);
+    return true;
   } catch (err) {
     logger.error("email", "Failed to send report (giving up after retries):");
     logger.error(`email`, `  Error: ${err instanceof Error ? redactSecrets(err.message) : String(err)}`);
@@ -79,6 +80,7 @@ export async function sendEmail(subject: string, text: string, html?: string, at
     logger.error(`email`, `  Config: host=${SMTP_HOST}, port=${SMTP_PORT || 587}, user=${SMTP_USER}, from=${EMAIL_FROM}`);
     logger.error(`email`, `  Tip: If using Gmail, ensure you're using an App Password (not your regular password).`);
     logger.error(`email`, `  Generate one at: https://myaccount.google.com/apppasswords`);
+    return false;
   }
 }
 
@@ -86,6 +88,6 @@ export async function sendEmail(subject: string, text: string, html?: string, at
  * Unrecoverable-error alert — distinct subject prefix so it's filterable from
  * routine cycle-report emails. Details are sanitized before sending.
  */
-export async function sendErrorAlertEmail(subject: string, sanitizedDetails: string): Promise<void> {
-  await sendEmail(`[ALERT] ${subject}`, redactSecrets(sanitizedDetails));
+export async function sendErrorAlertEmail(subject: string, sanitizedDetails: string): Promise<boolean> {
+  return sendEmail(`[ALERT] ${subject}`, redactSecrets(sanitizedDetails));
 }
