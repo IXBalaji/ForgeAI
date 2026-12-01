@@ -11,6 +11,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { openSync, closeSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { loadChildEnv } from "./child-env";
 import { registerActiveRun, clearActiveRun, getLogFilePath } from "./run-registry";
 
 /**
@@ -49,7 +50,9 @@ export async function spawnOrchestrator(cycleId: string, mode: "scan" | "triage"
       stdio: ["ignore", logFd, logFd],
       detached: true,
       env: {
-        ...process.env,
+        // Fresh .env values override the web server's start-time snapshot so the
+        // pipeline checks the same credentials Settings just verified.
+        ...loadChildEnv(repoRoot, process.env),
         // Ensure the child can find .env at the repo root
         NODE_ENV: process.env.NODE_ENV || "development",
       },
