@@ -11,7 +11,7 @@ export function diagnosticsDir(): string {
   return process.env.DIAGNOSTICS_DIR || path.join(process.cwd(), "logger", "diagnostics");
 }
 
-const REPORT_FILE = "last-run.json";
+const REPORT_FILE = "latest.json";
 const ALERT_FILE = "alert-state.json";
 const LOCK_FILE = "run.lock";
 

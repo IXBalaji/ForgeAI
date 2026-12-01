@@ -36,7 +36,7 @@ describe("report cache", () => {
   });
   it("returns null for missing, empty, half-written, wrong shape", () => {
     expect(readReport()).toBeNull();
-    const f = path.join(dir, "last-run.json");
+    const f = path.join(dir, "latest.json");
     fs.writeFileSync(f, "");
     expect(readReport()).toBeNull();
     fs.writeFileSync(f, "{");
