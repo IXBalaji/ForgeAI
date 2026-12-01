@@ -8,6 +8,8 @@ import {
   isStale,
   readCachedReport,
   evaluateStartGate,
+  isSameOrigin,
+  createRunGuard,
   type CheckResult,
   type DiagnosticsReport,
 } from "./diagnostics";
@@ -139,5 +141,50 @@ describe("evaluateStartGate", () => {
   it("allows when only optional checks failed", async () => {
     write(report([result({ id: "smtp", severity: "optional", status: "failed" })]));
     expect(await evaluateStartGate(async () => ({ exitCode: 0 }))).toEqual({ allowed: true });
+  });
+});
+
+describe("isSameOrigin", () => {
+  it("allows matching host", () => expect(isSameOrigin("http://localhost:3000", "localhost:3000")).toBe(true));
+  it("rejects a different host", () => expect(isSameOrigin("http://evil.example", "localhost:3000")).toBe(false));
+  it("allows a missing origin", () => expect(isSameOrigin(null, "localhost:3000")).toBe(true));
+  it("rejects a malformed origin", () => expect(isSameOrigin("not a url", "localhost:3000")).toBe(false));
+});
+
+describe("createRunGuard", () => {
+  it("shares one in-flight run between concurrent calls", async () => {
+    let release!: (v: { exitCode: number }) => void;
+    const run = vi.fn(() => new Promise<{ exitCode: number }>((r) => (release = r)));
+    const guard = createRunGuard({ run, now: () => 0 });
+    const a = guard();
+    const b = guard();
+    release({ exitCode: 0 });
+    expect(await a).toEqual({ exitCode: 0 });
+    expect(await b).toEqual({ exitCode: 0 });
+    expect(run).toHaveBeenCalledTimes(1);
+  });
+  it("skips within 5 s and runs again after", async () => {
+    let t = 1000;
+    const run = vi.fn(async () => ({ exitCode: 0 }));
+    const guard = createRunGuard({ run, now: () => t });
+    await guard();
+    t += 4000;
+    expect(await guard()).toEqual({ skipped: true });
+    expect(run).toHaveBeenCalledTimes(1);
+    t += 2000;
+    expect(await guard()).toEqual({ exitCode: 0 });
+    expect(run).toHaveBeenCalledTimes(2);
+  });
+  it("a failed run does not poison the guard", async () => {
+    const run = vi
+      .fn()
+      .mockResolvedValueOnce({ error: "boom" })
+      .mockRejectedValueOnce(new Error("x"))
+      .mockResolvedValueOnce({ exitCode: 0 });
+    const guard = createRunGuard({ run, now: () => 0 });
+    expect(await guard()).toEqual({ error: "boom" });
+    expect(await guard()).toEqual({ error: "Diagnostics run failed" });
+    expect(await guard()).toEqual({ exitCode: 0 });
+    expect(run).toHaveBeenCalledTimes(3);
   });
 });

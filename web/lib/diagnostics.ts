@@ -128,3 +128,46 @@ export async function evaluateStartGate(
   const failures = getBlockingFailures(report);
   return failures.length > 0 ? { allowed: false, failures } : { allowed: true };
 }
+
+export function isSameOrigin(origin: string | null, host: string | null): boolean {
+  if (origin === null) return true;
+  try {
+    return host !== null && new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
+type RunOutcome = { exitCode: number } | { error: string };
+
+/**
+ * Single-flight + throttle wrapper. Concurrent calls share one run; a call
+ * within minIntervalMs of the last successful finish resolves `{ skipped: true }`
+ * (caller should serve the cache). Failures never throttle or stick.
+ */
+export function createRunGuard(opts: {
+  run: () => Promise<RunOutcome>;
+  now?: () => number;
+  minIntervalMs?: number;
+}): () => Promise<RunOutcome | { skipped: true }> {
+  const now = opts.now ?? Date.now;
+  const minInterval = opts.minIntervalMs ?? 5000;
+  let inFlight: Promise<RunOutcome> | null = null;
+  let lastFinishedAt: number | null = null;
+  return async () => {
+    if (inFlight) return inFlight;
+    if (lastFinishedAt !== null && now() - lastFinishedAt < minInterval) return { skipped: true };
+    inFlight = (async (): Promise<RunOutcome> => {
+      try {
+        const out = await opts.run();
+        if ("exitCode" in out && out.exitCode === 0) lastFinishedAt = now();
+        return out;
+      } catch {
+        return { error: "Diagnostics run failed" };
+      } finally {
+        inFlight = null;
+      }
+    })();
+    return inFlight;
+  };
+}

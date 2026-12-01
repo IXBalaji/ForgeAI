@@ -1,12 +1,15 @@
 import { NextResponse } from "next/server";
-import { runDiagnosticsCli } from "@/lib/diagnostics";
+import { isSameOrigin, runDiagnosticsCli } from "@/lib/diagnostics";
 
 export const dynamic = "force-dynamic";
 
 const RATE_LIMIT_MS = 60_000;
 let lastCallAt = 0;
 
-export async function POST() {
+export async function POST(request: Request) {
+  if (!isSameOrigin(request.headers.get("origin"), request.headers.get("host"))) {
+    return NextResponse.json({ error: "forbidden_origin" }, { status: 403 });
+  }
   const now = Date.now();
   const elapsed = now - lastCallAt;
   if (lastCallAt > 0 && elapsed < RATE_LIMIT_MS) {
