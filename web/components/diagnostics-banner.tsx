@@ -53,7 +53,7 @@ export function DiagnosticsBanner() {
         aria-label="Dismiss diagnostics warning"
         onClick={() => setDismissed(true)}
       >
-        <span aria-hidden="true">×</span>
+        <span aria-hidden="true">&times;</span>
       </button>
     </div>
   );
