@@ -38,11 +38,18 @@ function buildAlert(report: DiagnosticsReport): { subject: string; body: string 
   return { subject, body };
 }
 
+function storeState(signature: string, now: number): void {
+  try {
+    writeAlertState({ signature, sentAt: new Date(now).toISOString() });
+  } catch (err) {
+    logger.warn("diagnostics", `Could not persist alert state: ${err instanceof Error ? redactSecrets(err.message) : "unknown error"}`);
+  }
+}
+
 async function postSlack(text: string): Promise<boolean> {
   try {
     const { notifySlack } = await import("../lib/notify.js");
-    await notifySlack(text);
-    return true;
+    return (await notifySlack(text)) === true;
   } catch (err) {
     logger.error("diagnostics", `Slack alert fallback failed: ${err instanceof Error ? redactSecrets(err.message) : "unknown error"}`);
     return false;
@@ -76,14 +83,14 @@ export async function maybeSendAlert(report: DiagnosticsReport, now: number = Da
     }
 
     if (emailed) {
-      writeAlertState({ signature, sentAt: new Date(now).toISOString() });
+      storeState(signature, now);
       return "sent";
     }
 
     const summary = redactSecrets(`[ALERT] ${subject} (email not delivered)\n${body}`);
     logger.error("diagnostics", summary);
     const slackOk = await postSlack(summary);
-    if (slackOk) writeAlertState({ signature, sentAt: new Date(now).toISOString() });
+    if (slackOk) storeState(signature, now);
     return "fallback";
   } catch (err) {
     try {

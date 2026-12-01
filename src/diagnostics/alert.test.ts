@@ -45,7 +45,7 @@ beforeEach(() => {
   process.env.DIAGNOSTICS_DIR = dir;
   sendErrorAlertEmail.mockReset().mockResolvedValue(true);
   sendEmail.mockReset().mockResolvedValue(true);
-  notifySlack.mockReset().mockResolvedValue(undefined);
+  notifySlack.mockReset().mockResolvedValue(true);
 });
 afterEach(() => {
   delete process.env.DIAGNOSTICS_DIR;
@@ -128,6 +128,30 @@ describe("maybeSendAlert", () => {
     sendErrorAlertEmail.mockRejectedValue(new Error("smtp"));
     notifySlack.mockRejectedValue(new Error("slack"));
     await expect(maybeSendAlert(blockedReport(), Date.now())).resolves.toBe("fallback");
+    expect(readAlertState()).toBeNull();
+  });
+
+  it("Slack resolving false counts as not delivered: no state stored", async () => {
+    sendErrorAlertEmail.mockResolvedValue(false);
+    notifySlack.mockResolvedValue(false);
+    expect(await maybeSendAlert(blockedReport(), Date.now())).toBe("fallback");
+    expect(readAlertState()).toBeNull();
+  });
+
+  it("Slack resolving true stores state; next call within 24h is skipped", async () => {
+    sendErrorAlertEmail.mockResolvedValue(false);
+    notifySlack.mockResolvedValue(true);
+    const t0 = Date.now();
+    expect(await maybeSendAlert(blockedReport(), t0)).toBe("fallback");
+    expect(readAlertState()).not.toBeNull();
+    expect(await maybeSendAlert(blockedReport(), t0 + HOUR)).toBe("skipped");
+  });
+
+  it("state-write failure after a successful email still returns sent", async () => {
+    const blocker = path.join(dir, "not-a-dir");
+    fs.writeFileSync(blocker, "x");
+    process.env.DIAGNOSTICS_DIR = blocker;
+    expect(await maybeSendAlert(blockedReport(), Date.now())).toBe("sent");
   });
 
   it("redacts secrets in the body", async () => {

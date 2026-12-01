@@ -3,17 +3,18 @@ import { redactSecrets } from "../observability/sanitize.js";
 import { logAudit } from "./audit-log.js";
 import { logger } from "./logger.js";
 
-export async function notifySlack(text: string): Promise<void> {
+export async function notifySlack(text: string): Promise<boolean> {
   const url = process.env.SLACK_WEBHOOK_URL;
   if (!url) {
     logger.info("notify", "SLACK_WEBHOOK_URL not set — report only printed to console.");
-    return;
+    return false;
   }
-  await fetch(url, {
+  const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ text }),
   });
+  return res.ok;
 }
 
 export interface UnrecoverableErrorContext {
