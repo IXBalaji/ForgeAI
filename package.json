@@ -7,6 +7,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "dev": "tsx src/cli/index.ts",
+    "diagnose": "tsx src/diagnostics/cli.ts",
     "start": "next start -p 3000",
     "scan": "node -e \"const { spawn } = require('node:child_process'); if (process.platform === 'win32') { const child = spawn('cmd', ['/c', 'start', '', '/b', 'pnpm', 'run', 'test:a11y:headed'], { detached: true, stdio: 'ignore', windowsHide: true }); child.unref(); } else { const child = spawn('sh', ['-lc', 'pnpm run test:a11y:headed >/dev/null 2>&1 &'], { detached: true, stdio: 'ignore' }); child.unref(); } console.log('Accessibility scan started in background.');\"",
     "scan:agent": "tsx src/cli/index.ts scan",
