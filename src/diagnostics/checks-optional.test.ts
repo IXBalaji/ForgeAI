@@ -72,6 +72,18 @@ describe("checkLangsmith", () => {
     expect(m.mock.calls[0][0]).toBe("https://api.smith.langchain.com/api/v1/sessions?limit=1");
     expect((m.mock.calls[0][1].headers as Record<string, string>)["x-api-key"]).toBe("ls-secret");
   });
+  it("honors legacy LANGCHAIN_TRACING_V2 / LANGCHAIN_API_KEY; LANGSMITH_* wins", async () => {
+    const m = stub(async () => new Response("{}", { status: 200 }));
+    const r = await checkLangsmith({ LANGCHAIN_API_KEY: "lc-key", LANGCHAIN_TRACING_V2: "true" } as NodeJS.ProcessEnv);
+    expect(r.status).toBe("ok");
+    expect((m.mock.calls[0][1].headers as Record<string, string>)["x-api-key"]).toBe("lc-key");
+    const off = await checkLangsmith({
+      LANGSMITH_API_KEY: "k",
+      LANGSMITH_TRACING_V2: "false",
+      LANGCHAIN_TRACING_V2: "true",
+    } as NodeJS.ProcessEnv);
+    expect(off.status).toBe("not_configured");
+  });
   it("endpoint variants are not doubled", async () => {
     for (const ep of ["https://eu.api.x.com/", "https://eu.api.x.com/api/v1", "https://eu.api.x.com/api/v1/"]) {
       const m = stub(async () => new Response("{}", { status: 200 }));

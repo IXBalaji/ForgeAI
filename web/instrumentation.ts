@@ -3,6 +3,8 @@
 // never throw and never delay server start.
 export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
+  // `next build` must not make real calls or send alerts.
+  if (process.env.NEXT_PHASE === "phase-production-build") return;
 
   const g = globalThis as { __forgeDiagnosticsStarted?: boolean };
   if (g.__forgeDiagnosticsStarted) return;

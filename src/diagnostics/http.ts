@@ -22,17 +22,23 @@ export function scrub(text: string, secrets: (string | undefined)[]): string {
   return redactSecrets(out);
 }
 
-async function attempt(url: string, init: RequestInit, timeoutMs: number): Promise<ProbeResult> {
+async function attempt(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  secrets: (string | undefined)[],
+): Promise<ProbeResult> {
   try {
     const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
     if (res.ok) return { ok: true };
     let body = "";
     try {
-      body = (await res.text()).slice(0, 200);
+      // Scrub the FULL body first: slicing first could cut a secret in half and leak its prefix.
+      body = scrub(await res.text(), secrets).slice(0, 200);
     } catch {
       /* ignore */
     }
-    const detail = redactSecrets(`HTTP ${res.status}${body ? ` ${body}` : ""}`);
+    const detail = scrub(`HTTP ${res.status}${body ? ` ${body}` : ""}`, secrets);
     if (res.status >= 500 || res.status === 429) return { ok: false, kind: "unreachable", detail };
     // 401/403 and other 4xx (e.g. 404 on a repo) are access problems.
     return { ok: false, kind: "auth", detail };
@@ -42,7 +48,7 @@ async function attempt(url: string, init: RequestInit, timeoutMs: number): Promi
       name === "TimeoutError" || name === "AbortError"
         ? `timed out after ${timeoutMs}ms`
         : ((err as Error)?.message ?? String(err));
-    return { ok: false, kind: "unreachable", detail: redactSecrets(msg) };
+    return { ok: false, kind: "unreachable", detail: scrub(msg, secrets) };
   }
 }
 
@@ -50,8 +56,9 @@ export async function probe(
   url: string,
   init: RequestInit,
   timeoutMs = 10_000,
+  secrets: (string | undefined)[] = [],
 ): Promise<ProbeResult> {
-  const first = await attempt(url, init, timeoutMs);
-  if (!first.ok && first.kind === "unreachable") return attempt(url, init, timeoutMs);
+  const first = await attempt(url, init, timeoutMs, secrets);
+  if (!first.ok && first.kind === "unreachable") return attempt(url, init, timeoutMs, secrets);
   return first;
 }

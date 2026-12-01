@@ -72,6 +72,7 @@ export function checkJira(
         },
       },
       opts?.timeoutMs,
+      [token, Buffer.from(`${email}:${token}`).toString("base64")],
     );
     if (r.ok) return { status: "ok", message: "Jira credentials accepted." };
     if (r.kind === "auth") {
@@ -111,7 +112,7 @@ export function checkGithub(
         "User-Agent": "forgeai-diagnostics",
       },
     };
-    const u = await probe("https://api.github.com/user", init, opts?.timeoutMs);
+    const u = await probe("https://api.github.com/user", init, opts?.timeoutMs, [token]);
     if (!u.ok) {
       return u.kind === "auth"
         ? {
@@ -125,7 +126,7 @@ export function checkGithub(
             message: `GitHub is unreachable (${u.detail}).`,
           };
     }
-    const r = await probe(`https://api.github.com/repos/${owner}/${repo}`, init, opts?.timeoutMs);
+    const r = await probe(`https://api.github.com/repos/${owner}/${repo}`, init, opts?.timeoutMs, [token]);
     if (r.ok) return { status: "ok", message: `GitHub token can access ${owner}/${repo}.` };
     return r.kind === "auth"
       ? {
@@ -152,6 +153,7 @@ export function checkAnthropic(
       "https://api.anthropic.com/v1/models?limit=1",
       { method: "GET", headers: { "x-api-key": key, "anthropic-version": "2023-06-01" } },
       opts?.timeoutMs,
+      [key],
     );
     if (r.ok) return { status: "ok", message: "Anthropic API key accepted." };
     return r.kind === "auth"

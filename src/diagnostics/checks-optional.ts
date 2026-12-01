@@ -77,8 +77,9 @@ export function checkLangsmith(
   env: NodeJS.ProcessEnv = process.env,
   opts?: CheckOpts,
 ): Promise<CheckResult> {
-  const key = cleanEnv(env.LANGSMITH_API_KEY);
-  const tracing = cleanEnv(env.LANGSMITH_TRACING_V2).toLowerCase() === "true";
+  // Same precedence as src/integrations/observability.ts: LANGSMITH_* wins over legacy LANGCHAIN_*.
+  const key = cleanEnv(env.LANGSMITH_API_KEY ?? env.LANGCHAIN_API_KEY);
+  const tracing = cleanEnv(env.LANGSMITH_TRACING_V2 ?? env.LANGCHAIN_TRACING_V2).toLowerCase() === "true";
   const endpoint = cleanEnv(env.LANGSMITH_ENDPOINT);
   return run(
     "langsmith",
@@ -95,6 +96,7 @@ export function checkLangsmith(
         langsmithSessionsUrl(endpoint),
         { method: "GET", headers: { "x-api-key": key, Accept: "application/json" } },
         opts?.timeoutMs,
+        [key],
       );
       if (r.ok) return { status: "ok", message: "LangSmith API key accepted." };
       if (r.kind === "auth") {

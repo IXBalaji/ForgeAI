@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import { ConfirmationDialog } from "./confirmation-dialog";
 import type { DiagnosticsBlockedResponse, RunMode } from "@/lib/types";
 import {
@@ -127,7 +128,8 @@ export function StartWorkflowButton({
         <p id="start-blocked-error" role="alert" className="start-blocked-error">
           <span aria-hidden="true">⚠ </span>
           Cannot start: a required service failed its check.{" "}
-          {blocking.map((f) => formatFailureLine(f)).join("; ")}
+          {blocking.map((f) => formatFailureLine(f)).join("; ")}{" "}
+          <Link href="/settings">Re-run diagnostics in Settings</Link>
         </p>
       )}
       <ConfirmationDialog

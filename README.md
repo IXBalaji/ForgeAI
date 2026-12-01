@@ -158,7 +158,12 @@ in `logger/diagnostics/latest.json` (alert dedupe state in
 services. On a critical failure an `[ALERT]` email goes to the recipients managed
 on the Settings page (`EMAIL_TO` / `EMAIL_CC` / `EMAIL_BCC`), at most once per
 24 h for an unchanged failure; if email is unavailable it falls back to Slack and
-the log. Optional failures never send email.
+the log. Optional failures never send email. "Send test alert" posts to email and,
+if `SLACK_WEBHOOK_URL` is set, Slack, and reports which channels were reached.
+
+The web Start gate fails open if the diagnostics process itself cannot run
+(credential failures always block), and credentials are re-read from `.env` for
+each run (the pipeline is spawned with the fresh `.env` values).
 
 The diagnostics endpoints have no authentication, like the rest of the app; the
 POST routes only check that the request is same-origin.

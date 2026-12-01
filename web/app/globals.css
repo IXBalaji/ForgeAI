@@ -1831,6 +1831,32 @@ body {
   text-decoration: underline;
 }
 
+.diagnostics-banner__body {
+  flex: 1;
+}
+
+.diagnostics-banner__dismiss {
+  flex-shrink: 0;
+  min-width: 2rem;
+  min-height: 2rem;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-md);
+  color: var(--color-text);
+  font-size: 1.25rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.diagnostics-banner__dismiss:hover {
+  border-color: var(--color-warning);
+}
+
+.start-blocked-error a {
+  color: inherit;
+  text-decoration: underline;
+}
+
 .start-blocked-error {
   flex-basis: 100%;
   text-align: center;

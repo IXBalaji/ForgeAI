@@ -10,6 +10,8 @@ import {
 
 export function DiagnosticsBanner() {
   const [report, setReport] = useState<DiagnosticsReport | null>(null);
+  // Session-only: React state, no storage, so the banner returns on reload.
+  const [dismissed, setDismissed] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -27,7 +29,7 @@ export function DiagnosticsBanner() {
   }, []);
 
   const warnings = getWarnings(report);
-  if (warnings.length === 0) return null;
+  if (warnings.length === 0 || dismissed) return null;
 
   return (
     <div className="diagnostics-banner" role="status">
@@ -45,6 +47,14 @@ export function DiagnosticsBanner() {
           Review diagnostics in Settings
         </Link>
       </div>
+      <button
+        type="button"
+        className="diagnostics-banner__dismiss"
+        aria-label="Dismiss diagnostics warning"
+        onClick={() => setDismissed(true)}
+      >
+        <span aria-hidden="true">×</span>
+      </button>
     </div>
   );
 }
