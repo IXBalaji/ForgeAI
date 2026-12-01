@@ -133,6 +133,36 @@ unattended run is trustworthy.
   not container/process isolation. Fine for one ticket at a time; revisit if
   running tickets concurrently.
 
+## System diagnostics
+
+Before (and independently of) any run, ForgeAI makes a real, cheap call to each
+external service instead of only checking that its env vars are set.
+
+- **Critical** (Jira, GitHub, Anthropic): if any fails, the web Start button is
+  disabled, `POST /api/workflow/start` refuses, and the pipeline-starting CLI
+  commands exit non-zero.
+- **Optional** (SMTP, LangSmith, Slack): a failure never blocks; it shows as a
+  warning banner at the top of every page.
+
+```bash
+npm run diagnose                  # full report
+npm run diagnose -- --critical-only
+npm run diagnose -- --no-alert    # check without sending any alert
+npm run diagnose -- --test-alert  # send a real test alert to the Settings recipients
+```
+
+Diagnostics run when the web server starts, from the Settings page ("Run
+diagnostics"), and fresh before each workflow start. The latest result is cached
+in `logger/diagnostics/latest.json` (alert dedupe state in
+`alert-state.json`); the banner reads only this cache and never calls external
+services. On a critical failure an `[ALERT]` email goes to the recipients managed
+on the Settings page (`EMAIL_TO` / `EMAIL_CC` / `EMAIL_BCC`), at most once per
+24 h for an unchanged failure; if email is unavailable it falls back to Slack and
+the log. Optional failures never send email.
+
+The diagnostics endpoints have no authentication, like the rest of the app; the
+POST routes only check that the request is same-origin.
+
 ## Directory layout
 
 ```
