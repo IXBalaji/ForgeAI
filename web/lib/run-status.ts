@@ -1,6 +1,6 @@
 import { db, requireDb } from "./db";
 import { iterationCycles, tickets, fixAttempts, reviewResults, deployments } from "./schema";
-import { eq, or, gte, and, inArray, desc } from "drizzle-orm";
+import { eq, gte, and, inArray, desc } from "drizzle-orm";
 import type { RunStatus, RunMode, Stage } from "./types";
 
 /**
@@ -10,9 +10,9 @@ import type { RunStatus, RunMode, Stage } from "./types";
  * - DB row counts (authoritative "confirmed so far")
  * - Log-tail regex (best-effort "what's happening right now")
  *
- * Per the plan: the DB-only heuristic is sound because the duplicate-run guard
- * guarantees at most one active cycle at a time, so rows created at/after
- * `startedAt` are presumptively this run's rows.
+ * Tickets are this cycle's by tickets.cycle_id. Fix attempts, reviews and
+ * deployments have no cycle id, so they are still windowed by `startedAt`
+ * (sound because only one cycle runs at a time).
  */
 export async function deriveRunStatus(
   cycleId: string,
@@ -33,15 +33,7 @@ export async function deriveRunStatus(
 
   // If the cycle is complete, surface the results
   if (endedAt) {
-    const epicKey = cycle.epicKey;
-    const allTickets = await database
-      .select()
-      .from(tickets)
-      .where(
-        epicKey
-          ? or(gte(tickets.createdAt, cycle.startedAt), eq(tickets.epicKey, epicKey))
-          : gte(tickets.createdAt, cycle.startedAt),
-      );
+    const allTickets = await database.select().from(tickets).where(cycleTicketsCondition(cycleId));
 
     const fixed = allTickets.filter((t) => t.status === "done");
     const parked = allTickets.filter((t) => t.status === "parked");
@@ -72,7 +64,7 @@ export async function deriveRunStatus(
       stage: completedStage,
       stageDetail: null,
       loopIterationHint: null,
-      counts: await deriveCounts(cycle.startedAt, epicKey, database),
+      counts: await deriveCounts(cycleId, cycle.startedAt, database),
       recentLog: logLines.slice(-20),
       processAlive,
       failed: isCycleFailed(exitCode, failure.failureCategory),
@@ -90,10 +82,9 @@ export async function deriveRunStatus(
   }
 
   // Still running — derive coarse stage from DB rows + log patterns
-  const epicKey = cycle.epicKey;
-  const stage = await deriveStageFromDB(cycle.startedAt, epicKey, logLines, database);
+  const stage = await deriveStageFromDB(cycleId, cycle.startedAt, logLines, database);
   const stageDetail = parseStageDetailFromLog(logLines);
-  const counts = await deriveCounts(cycle.startedAt, epicKey, database);
+  const counts = await deriveCounts(cycleId, cycle.startedAt, database);
   // Once a merge has happened this cycle, every subsequent deployment marks
   // the start of another fix→review→merge→verify pass — surface that as a
   // "cycle N" hint instead of leaving the timeline looking identical to the
@@ -121,25 +112,17 @@ export async function deriveRunStatus(
 }
 
 /**
- * Tickets belonging to a cycle — the same heuristic as the queries above:
- * created during the run, or attached to its epic (reused tickets get the
- * current epicKey reassigned by triage).
+ * Tickets belonging to a cycle: exactly the rows stamped with its cycle id
+ * (tickets.cycle_id). Legacy rows with no cycle id never show up for a cycle.
  */
-export function cycleTicketsCondition(startedAt: Date, epicKey: string | null) {
-  return epicKey ? or(gte(tickets.createdAt, startedAt), eq(tickets.epicKey, epicKey)) : gte(tickets.createdAt, startedAt);
+export function cycleTicketsCondition(cycleId: string) {
+  return eq(tickets.cycleId, cycleId);
 }
 
-async function deriveStageFromDB(startedAt: Date, epicKey: string | null, logLines: string[], database: NonNullable<typeof db>): Promise<Stage> {
+async function deriveStageFromDB(cycleId: string, startedAt: Date, logLines: string[], database: NonNullable<typeof db>): Promise<Stage> {
   const logStage = inferStageFromLog(logLines);
 
-  const ticketsCount = await database
-    .select()
-    .from(tickets)
-    .where(
-      epicKey
-        ? or(gte(tickets.createdAt, startedAt), eq(tickets.epicKey, epicKey))
-        : gte(tickets.createdAt, startedAt),
-    );
+  const ticketsCount = await database.select().from(tickets).where(cycleTicketsCondition(cycleId));
 
   if (ticketsCount.length === 0) {
     return logStage ?? "scan";
@@ -213,12 +196,8 @@ function stageOrder(stage: Stage): number {
   return STAGE_ORDER[stage] ?? -1;
 }
 
-async function deriveCounts(startedAt: Date, epicKey: string | null, database: NonNullable<typeof db>) {
-  const allTickets = await database.select().from(tickets).where(
-    epicKey
-      ? or(gte(tickets.createdAt, startedAt), eq(tickets.epicKey, epicKey))
-      : gte(tickets.createdAt, startedAt),
-  );
+async function deriveCounts(cycleId: string, startedAt: Date, database: NonNullable<typeof db>) {
+  const allTickets = await database.select().from(tickets).where(cycleTicketsCondition(cycleId));
 
   const allAttempts = await database
     .select()

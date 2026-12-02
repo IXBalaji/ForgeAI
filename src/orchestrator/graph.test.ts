@@ -23,7 +23,59 @@ vi.mock("@langchain/langgraph-checkpoint-postgres", () => ({
   PostgresSaver: { fromConnString: () => ({ setup: vi.fn() }) },
 }));
 vi.mock("../db/client.js", () => ({ db: {} }));
-vi.mock("../db/schema.js", () => ({ tickets: {}, issues: {}, iterationCycles: {}, fixAttempts: {}, reportsGenerated: {} }));
+
+// Column references are plain strings so the fake drizzle operators below can
+// evaluate conditions against in-memory rows (same style as
+// triage-from-reports.test.ts).
+const TICKETS_TABLE = { __name: "tickets", id: "id", status: "status", cycleId: "cycleId", epicKey: "epicKey", jiraKey: "jiraKey" };
+const FIX_ATTEMPTS_TABLE = { __name: "fix_attempts", id: "id", ticketId: "ticketId", branch: "branch", createdAt: "createdAt" };
+const CYCLES_TABLE = { __name: "iteration_cycles", id: "id", epicKey: "epicKey" };
+vi.mock("../db/schema.js", () => ({
+  tickets: TICKETS_TABLE,
+  issues: { __name: "issues", id: "id" },
+  iterationCycles: CYCLES_TABLE,
+  fixAttempts: FIX_ATTEMPTS_TABLE,
+  reportsGenerated: { __name: "reports_generated", cycleId: "cycleId", type: "type" },
+}));
+
+type Pred = (row: any) => boolean;
+vi.mock("drizzle-orm", () => ({
+  eq: (col: string, val: unknown): Pred => (row) => row[col] === val,
+  isNull: (col: string): Pred => (row) => row[col] === null || row[col] === undefined,
+  inArray: (col: string, vals: unknown[]): Pred => (row) => vals.includes(row[col]),
+  notInArray: (col: string, vals: unknown[]): Pred => (row) => !vals.includes(row[col]),
+  and: (...preds: Array<Pred | undefined>): Pred => (row) => preds.every((p) => !p || p(row)),
+}));
+vi.mock("../lib/logger.js", () => ({
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+  runWithCycleLogger: async (_id: string, fn: () => any) => fn(),
+}));
+
+interface FakeDbState {
+  rows: Record<string, any[]>;
+  updates: Array<{ table: string; values: any; matched: string[] }>;
+}
+
+function buildFakeDb(state: FakeDbState) {
+  const rowsOf = (table: any): any[] => state.rows[table.__name] ?? [];
+  return {
+    select: () => ({
+      from: (table: any) => ({
+        where: (pred?: Pred) => Promise.resolve(rowsOf(table).filter((r) => (pred ? pred(r) : true))),
+      }),
+    }),
+    update: (table: any) => ({
+      set: (values: any) => ({
+        where: (pred: Pred) => {
+          const matched = rowsOf(table).filter((r) => pred(r));
+          state.updates.push({ table: table.__name, values, matched: matched.map((r) => r.id) });
+          for (const r of matched) Object.assign(r, values);
+          return Promise.resolve();
+        },
+      }),
+    }),
+  };
+}
 vi.mock("../triage/triage-from-reports.js", () => ({ triageFromReports: vi.fn() }));
 vi.mock("../development/developer-agent.js", () => ({
   fixTicketOnBranch: vi.fn(),
@@ -90,6 +142,95 @@ describe("routeAfterTriage", () => {
     const { routeAfterTriage } = await import("./graph.js");
     const result = await routeAfterTriage({ cycleId: "cycle-1", cycleNumber: 0, mode: "triage", epicKey: "EPIC-1" } as any);
     expect(result).toBe("preProcessEmail");
+  });
+
+  it("releases when all tickets of THIS cycle are resolved even if another cycle has open tickets", async () => {
+    const state: FakeDbState = {
+      rows: {
+        tickets: [
+          { id: "mine-done", cycleId: "cycle-1", status: "done", epicKey: null },
+          { id: "mine-parked", cycleId: "cycle-1", status: "parked", epicKey: null },
+          { id: "other-open", cycleId: "cycle-0", status: "open", epicKey: null },
+          { id: "legacy-review", cycleId: null, status: "in_review", epicKey: null },
+        ],
+      },
+      updates: [],
+    };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+    const { routeAfterTriage } = await import("./graph.js");
+    const result = await routeAfterTriage({ cycleId: "cycle-1", cycleNumber: 1, mode: "full", epicKey: null } as any);
+    expect(result).toBe("release");
+  });
+
+  it("keeps fixing when THIS cycle still has an unresolved ticket", async () => {
+    const state: FakeDbState = {
+      rows: {
+        tickets: [
+          { id: "mine-open", cycleId: "cycle-1", status: "in_review", epicKey: null },
+          { id: "other-done", cycleId: "cycle-0", status: "done", epicKey: null },
+        ],
+      },
+      updates: [],
+    };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+    const { routeAfterTriage } = await import("./graph.js");
+    const result = await routeAfterTriage({ cycleId: "cycle-1", cycleNumber: 1, mode: "full", epicKey: null } as any);
+    expect(result).toBe("preProcessEmail");
+  });
+});
+
+describe("recoverDanglingWorkNode", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  it("ignores stranded tickets of another cycle (and legacy cycle-less ones), logging them at warn", async () => {
+    const state: FakeDbState = {
+      rows: {
+        tickets: [
+          { id: "other-1", cycleId: "cycle-0", status: "in_progress", jiraKey: "A-1" },
+          { id: "legacy-1", cycleId: null, status: "in_review", jiraKey: "A-2" },
+        ],
+        fix_attempts: [
+          { id: "fa-1", ticketId: "other-1", branch: "fix/old", createdAt: new Date("2026-11-01") },
+        ],
+      },
+      updates: [],
+    };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+    const { recoverDanglingWorkNode } = await import("./graph.js");
+    const { logger } = await import("../lib/logger.js");
+
+    const result = await recoverDanglingWorkNode({ cycleId: "cycle-1", mode: "full", epicKey: null } as any);
+
+    expect(result).toEqual({});
+    // No status reset and no branch recovery for another cycle's tickets.
+    expect(state.updates).toEqual([]);
+    expect(state.rows.tickets.map((t) => t.status)).toEqual(["in_progress", "in_review"]);
+    const warnings = (logger.warn as any).mock.calls.map((c: any[]) => String(c[1]));
+    expect(warnings.some((w: string) => w.includes("cycle-0"))).toBe(true);
+    expect(warnings.some((w: string) => /legacy|no cycle/i.test(w))).toBe(true);
+  });
+
+  it("still resets this cycle's stuck ticket with no recoverable branch back to open", async () => {
+    const state: FakeDbState = {
+      rows: {
+        tickets: [
+          { id: "mine-1", cycleId: "cycle-1", status: "in_progress", jiraKey: "A-3" },
+          { id: "other-1", cycleId: "cycle-0", status: "in_progress", jiraKey: "A-1" },
+        ],
+        fix_attempts: [],
+      },
+      updates: [],
+    };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+    const { recoverDanglingWorkNode } = await import("./graph.js");
+
+    const result = await recoverDanglingWorkNode({ cycleId: "cycle-1", mode: "full", epicKey: null } as any);
+
+    expect(result).toEqual({});
+    expect(state.rows.tickets.find((t) => t.id === "mine-1")!.status).toBe("open");
+    expect(state.rows.tickets.find((t) => t.id === "other-1")!.status).toBe("in_progress");
   });
 });
 

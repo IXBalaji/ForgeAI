@@ -40,7 +40,7 @@ export async function GET(
 
     let ticketRows: TicketRow[] | null = null;
     if (mode !== RUN_MODE.scan) {
-      const cycleTickets = await database.select().from(tickets).where(cycleTicketsCondition(cycle.startedAt, cycle.epicKey));
+      const cycleTickets = await database.select().from(tickets).where(cycleTicketsCondition(cycle.id));
       const ticketIds = cycleTickets.map((t) => t.id);
       const issueIds = [...new Set(cycleTickets.flatMap((t) => (Array.isArray(t.issueIds) ? (t.issueIds as string[]) : [])))];
 

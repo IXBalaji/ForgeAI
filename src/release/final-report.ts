@@ -48,11 +48,7 @@ export async function generateFinalReport(cycleId: string): Promise<FinalReportR
   const [cycle] = await db.select().from(iterationCycles).where(eq(iterationCycles.id, cycleId));
   if (!cycle) throw new Error(`No iteration_cycles row found for ${cycleId}`);
 
-  const epicFilter = cycle.epicKey ? eq(tickets.epicKey, cycle.epicKey) : undefined;
-  const cycleTickets = await db
-    .select()
-    .from(tickets)
-    .where(epicFilter ? and(gte(tickets.createdAt, cycle.startedAt), epicFilter) : gte(tickets.createdAt, cycle.startedAt));
+  const cycleTickets = await db.select().from(tickets).where(eq(tickets.cycleId, cycleId));
   const ticketIds = cycleTickets.map((t) => t.id);
 
   const attempts = ticketIds.length > 0

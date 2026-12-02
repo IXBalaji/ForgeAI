@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+vi.mock("./db", () => ({ db: null, requireDb: () => { throw new Error("no db in unit tests"); } }));
 import { parseFailureFromLog, isCycleFailed } from "./run-status";
 
 describe("parseFailureFromLog", () => {
@@ -48,5 +49,15 @@ describe("isCycleFailed", () => {
   it("is false when there is no failure category and the exit code is 0 or null", () => {
     expect(isCycleFailed(0, null)).toBe(false);
     expect(isCycleFailed(null, null)).toBe(false);
+  });
+});
+
+describe("cycleTicketsCondition", () => {
+  it("filters tickets by cycle_id only (no createdAt/epic heuristic)", async () => {
+    const { PgDialect } = await import("drizzle-orm/pg-core");
+    const { cycleTicketsCondition } = await import("./run-status");
+    const query = new PgDialect().sqlToQuery(cycleTicketsCondition("cycle-1")!);
+    expect(query.sql).toBe('"tickets"."cycle_id" = $1');
+    expect(query.params).toEqual(["cycle-1"]);
   });
 });

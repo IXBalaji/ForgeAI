@@ -135,7 +135,7 @@ const DEPLOY_SETTLE_MS = parseInt(process.env.DEPLOY_SETTLE_MS ?? "150000", 10);
  * merge and verification), in which case it skips straight to a verification
  * scan instead of merging a second time.
  */
-async function recoverDanglingWorkNode(state: typeof CycleState.State) {
+export async function recoverDanglingWorkNode(state: typeof CycleState.State) {
   // Dangling-work recovery is a "full pipeline" concern — a scan-only or
   // triage-only run should never reach into another run's stranded fix
   // branch just because it happened to start while one was stuck.
@@ -145,7 +145,34 @@ async function recoverDanglingWorkNode(state: typeof CycleState.State) {
   // committed; "in_review" = committed (and possibly merged) but the process
   // died before the post-merge verification pass could confirm it. Both are stuck
   // mid-flight work from a crashed prior run.
-  const stuckTickets = await db.select().from(tickets).where(inArray(tickets.status, ["in_progress", "in_review"]));
+  const allStuckTickets = await db.select().from(tickets).where(inArray(tickets.status, ["in_progress", "in_review"]));
+
+  // Stranded-ticket policy: stuck tickets belong to the cycle that created
+  // them. Only this run's cycle (the resume path reuses the same cycle id) is
+  // recovered here; another cycle's stranded tickets — and legacy rows with no
+  // cycle id — are left untouched and only logged, so resuming that cycle by
+  // id stays the supported way to finish them.
+  const stuckTickets = allStuckTickets.filter((t) => t.cycleId === state.cycleId);
+  const strandedByCycle = new Map<string, number>();
+  let legacyStranded = 0;
+  for (const t of allStuckTickets) {
+    if (t.cycleId === state.cycleId) continue;
+    if (!t.cycleId) legacyStranded++;
+    else strandedByCycle.set(t.cycleId, (strandedByCycle.get(t.cycleId) ?? 0) + 1);
+  }
+  for (const [otherCycleId, count] of strandedByCycle) {
+    logger.warn(
+      "orchestrate",
+      `Leaving ${count} stranded in-progress/in-review ticket(s) of cycle ${otherCycleId} untouched — resume that cycle by id to finish them.`,
+    );
+  }
+  if (legacyStranded > 0) {
+    logger.warn(
+      "orchestrate",
+      `Leaving ${legacyStranded} stranded in-progress/in-review legacy ticket(s) with no cycle id untouched.`,
+    );
+  }
+
   if (stuckTickets.length === 0) return {};
 
   const ticketIds = stuckTickets.map((t) => t.id);
@@ -228,10 +255,13 @@ async function recoverDanglingWorkNode(state: typeof CycleState.State) {
     return {};
   }
 
-  // Reuse the recovered tickets' own epicKey (rather than letting triageNode
-  // mint a fresh one for this invocation) so the verification pass can find
-  // them by epic once we're back at scan/triage.
-  const epicKey = stuckTickets.find((t) => group.ticketIds.includes(t.id))?.epicKey ?? null;
+  // The recovered tickets are this cycle's own, so the epic is this cycle's
+  // epic — taken from state or the cycle row (ensureEpic stores it there),
+  // never from another cycle's tickets.
+  const [cycleRow] = state.epicKey
+    ? []
+    : await db.select().from(iterationCycles).where(eq(iterationCycles.id, state.cycleId));
+  const epicKey = state.epicKey ?? cycleRow?.epicKey ?? null;
 
   // A branch merged directly into QA (no PR) leaves no server-side "merged"
   // status to check, unlike the old PR-gated flow — so if the process died
@@ -363,11 +393,10 @@ export async function routeAfterTriage(state: typeof CycleState.State) {
     logger.info("orchestrate", `Max cycles reached — moving to release.`);
     return "release";
   }
-  const epicFilter = state.epicKey ? eq(tickets.epicKey, state.epicKey) : undefined;
   const unresolved = await db
     .select({ id: tickets.id })
     .from(tickets)
-    .where(epicFilter ? and(epicFilter, notInArray(tickets.status, ["done", "parked", "flagged"])) : notInArray(tickets.status, ["done", "parked", "flagged"]));
+    .where(and(eq(tickets.cycleId, state.cycleId), notInArray(tickets.status, ["done", "parked", "flagged"])));
 
   if (unresolved.length === 0) {
     logger.info("orchestrate", `All ticket(s) for cycle ${state.cycleId} are resolved (done/parked/flagged) — releasing.`);
@@ -392,10 +421,10 @@ async function preProcessEmailNode(state: typeof CycleState.State) {
       return {};
     }
 
-    const epicFilter = state.epicKey ? eq(tickets.epicKey, state.epicKey) : undefined;
-    const openTickets = epicFilter
-      ? await db.select().from(tickets).where(and(eq(tickets.status, "open"), epicFilter))
-      : await db.select().from(tickets).where(eq(tickets.status, "open"));
+    const openTickets = await db
+      .select()
+      .from(tickets)
+      .where(and(eq(tickets.status, "open"), eq(tickets.cycleId, state.cycleId)));
 
     const ticketIssueIds = openTickets.flatMap((t) => (t.issueIds as string[] | null) ?? []);
     const relatedIssues = ticketIssueIds.length > 0
@@ -468,11 +497,11 @@ async function finishNode(state: typeof CycleState.State) {
 // Git/DB setup only, no model call — not wrapped in runAgentTrace.
 async function prepareBranchNode(state: typeof CycleState.State) {
   const repoPath = assertTargetRepoConfigured();
-  const epicKey = state.epicKey;
 
-  const openTickets = epicKey
-    ? await db.select().from(tickets).where(and(eq(tickets.status, "open"), eq(tickets.epicKey, epicKey)))
-    : await db.select().from(tickets).where(eq(tickets.status, "open"));
+  const openTickets = await db
+    .select()
+    .from(tickets)
+    .where(and(eq(tickets.status, "open"), eq(tickets.cycleId, state.cycleId)));
 
   if (openTickets.length === 0) {
     logger.info("orchestrate", `No open tickets found.`);

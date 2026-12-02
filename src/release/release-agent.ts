@@ -56,22 +56,16 @@ export async function createReleasePr(
  */
 export async function runReleaseAgent(cycleId: string): Promise<ReleaseReport> {
   const [cycle] = await db.select().from(iterationCycles).where(eq(iterationCycles.id, cycleId));
-  const epicKey = cycle?.epicKey ?? null;
 
-  const epicFilter = epicKey ? eq(tickets.epicKey, epicKey) : undefined;
+  // Only this cycle's tickets (tickets.cycle_id); legacy rows with no cycle id
+  // and other cycles' tickets are never reported here.
+  const ticketsWithStatus = (status: "done" | "parked" | "flagged" | "open") =>
+    db.select().from(tickets).where(and(eq(tickets.status, status), eq(tickets.cycleId, cycleId)));
 
-  const doneTickets = await db.select().from(tickets).where(
-    epicFilter ? and(eq(tickets.status, "done"), epicFilter) : eq(tickets.status, "done"),
-  );
-  const parkedTickets = await db.select().from(tickets).where(
-    epicFilter ? and(eq(tickets.status, "parked"), epicFilter) : eq(tickets.status, "parked"),
-  );
-  const flaggedTickets = await db.select().from(tickets).where(
-    epicFilter ? and(eq(tickets.status, "flagged"), epicFilter) : eq(tickets.status, "flagged"),
-  );
-  const openTickets = await db.select().from(tickets).where(
-    epicFilter ? and(eq(tickets.status, "open"), epicFilter) : eq(tickets.status, "open"),
-  );
+  const doneTickets = await ticketsWithStatus("done");
+  const parkedTickets = await ticketsWithStatus("parked");
+  const flaggedTickets = await ticketsWithStatus("flagged");
+  const openTickets = await ticketsWithStatus("open");
 
   const summaryLine =
     `Accessibility remediation cycle ${cycleId} complete: ${doneTickets.length} fixed, ` +
