@@ -9,6 +9,12 @@ import {
   getBlockingFailures,
   type DiagnosticsReport,
 } from "@/lib/diagnostics-shared";
+import {
+  buildStartRequestBody,
+  describeStartConflict,
+  type BlockedCycle,
+  type StartAction,
+} from "@/lib/start-request";
 
 interface StartWorkflowButtonProps {
   onStartSuccess: (cycleId: string) => void;
@@ -23,6 +29,10 @@ export function StartWorkflowButton({
   const [isStarting, setIsStarting] = useState(false);
   const [mode, setMode] = useState<RunMode>("full");
   const [blocking, setBlocking] = useState<DiagnosticsBlockedResponse["failures"]>([]);
+  // Incomplete previous cycle that failed permanently: offer force / start fresh.
+  const [blockedCycle, setBlockedCycle] = useState<BlockedCycle | null>(null);
+  // What the confirmation dialog starts: a normal run, or "Start fresh".
+  const [dialogAction, setDialogAction] = useState<StartAction>("normal");
 
   const refreshReport = useCallback(async () => {
     try {
@@ -44,6 +54,13 @@ export function StartWorkflowButton({
   const isBlocked = blocking.length > 0;
 
   const handleClick = () => {
+    setDialogAction("normal");
+    setIsDialogOpen(true);
+  };
+
+  const handleStartFreshClick = () => {
+    setMode("full");
+    setDialogAction("fresh");
     setIsDialogOpen(true);
   };
 
@@ -51,25 +68,22 @@ export function StartWorkflowButton({
     setIsDialogOpen(false);
   };
 
-  const handleConfirm = async () => {
+  const handleConfirm = () => startRun(dialogAction);
+
+  const startRun = async (action: StartAction) => {
     setIsStarting(true);
 
     try {
       const response = await fetch("/api/workflow/start", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ mode }),
+        body: JSON.stringify(buildStartRequestBody(action === "normal" ? mode : "full", action)),
       });
 
       if (response.status === 409) {
-        const data = await response.json();
-        onStartError(
-          data.error === "incomplete_cycle_blocked"
-            ? `Cannot continue the incomplete cycle: ${data.reason}`
-            : data.error === "stalled"
-              ? "A previous run stalled (process died but DB row exists). Manual recovery required."
-              : "A workflow is already running."
-        );
+        const conflict = describeStartConflict(await response.json());
+        setBlockedCycle(conflict.blocked);
+        onStartError(conflict.message);
         setIsDialogOpen(false);
         setIsStarting(false);
         return;
@@ -103,6 +117,7 @@ export function StartWorkflowButton({
       }
 
       const data = await response.json();
+      setBlockedCycle(null);
       onStartSuccess(data.cycleId);
       setIsDialogOpen(false);
       setIsStarting(false);
@@ -134,6 +149,30 @@ export function StartWorkflowButton({
           <Link href="/settings">Re-run diagnostics in Settings</Link>
         </p>
       )}
+      {blockedCycle && (
+        <div role="alert" className="start-blocked-error">
+          <p>
+            <span aria-hidden="true">⚠ </span>
+            Cannot continue the incomplete cycle {blockedCycle.cycleId}: {blockedCycle.reason}
+          </p>
+          <button
+            type="button"
+            className="button-secondary"
+            onClick={() => void startRun("force")}
+            disabled={isStarting}
+          >
+            Resume anyway (force)
+          </button>{" "}
+          <button
+            type="button"
+            className="button-secondary"
+            onClick={handleStartFreshClick}
+            disabled={isStarting}
+          >
+            Start fresh
+          </button>
+        </div>
+      )}
       <ConfirmationDialog
         isOpen={isDialogOpen}
         mode={mode}
@@ -141,6 +180,19 @@ export function StartWorkflowButton({
         onCancel={handleCancel}
         onConfirm={handleConfirm}
         isStarting={isStarting}
+        {...(dialogAction === "fresh" && blockedCycle
+          ? {
+              title: "Start a fresh cycle",
+              notice: (
+                <p>
+                  This abandons cycle <code>{blockedCycle.cycleId}</code>: its Epic is closed as
+                  abandoned and its tickets are left as they are. A new cycle with new tickets starts.
+                </p>
+              ),
+              confirmLabel: "Abandon and start fresh",
+              lockMode: true,
+            }
+          : {})}
       />
     </>
   );

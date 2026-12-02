@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import type { RunMode } from "@/lib/types";
 
 interface ConfirmationDialogProps {
@@ -10,6 +10,11 @@ interface ConfirmationDialogProps {
   onCancel: () => void;
   onConfirm: () => void;
   isStarting: boolean;
+  /** Overrides for reuse (e.g. "Start fresh"): heading, warning shown first, confirm label, fixed mode. */
+  title?: string;
+  notice?: ReactNode;
+  confirmLabel?: string;
+  lockMode?: boolean;
 }
 
 const MODE_OPTIONS: Array<{ value: RunMode; label: string; description: string }> = [
@@ -25,6 +30,10 @@ export function ConfirmationDialog({
   onCancel,
   onConfirm,
   isStarting,
+  title = "Start Remediation Pipeline",
+  notice,
+  confirmLabel = "Start Pipeline",
+  lockMode = false,
 }: ConfirmationDialogProps) {
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -78,8 +87,9 @@ export function ConfirmationDialog({
       aria-describedby="dialog-description"
     >
       <div className="dialog-content">
-        <h2 id="dialog-title">Start Remediation Pipeline</h2>
+        <h2 id="dialog-title">{title}</h2>
         <div id="dialog-description" className="dialog-body">
+          {notice && <div className="dialog-notice" role="note">{notice}</div>}
           <fieldset className="mode-picker">
             <legend>Run depth</legend>
             {MODE_OPTIONS.map((option) => (
@@ -91,7 +101,7 @@ export function ConfirmationDialog({
                   value={option.value}
                   checked={mode === option.value}
                   onChange={() => onModeChange(option.value)}
-                  disabled={isStarting}
+                  disabled={isStarting || lockMode}
                 />
                 <span>
                   <strong>{option.label}</strong>
@@ -145,7 +155,7 @@ export function ConfirmationDialog({
             disabled={isStarting}
             className="button-primary"
           >
-            {isStarting ? "Starting..." : "Start Pipeline"}
+            {isStarting ? "Starting..." : confirmLabel}
           </button>
         </div>
       </div>

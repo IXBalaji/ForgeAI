@@ -500,7 +500,7 @@ export async function finishNode(state: typeof CycleState.State) {
 }
 
 // Git/DB setup only, no model call — not wrapped in runAgentTrace.
-async function prepareBranchNode(state: typeof CycleState.State) {
+export async function prepareBranchNode(state: typeof CycleState.State) {
   const repoPath = assertTargetRepoConfigured();
 
   const openTickets = await db

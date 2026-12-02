@@ -244,6 +244,22 @@ describe("findIncompleteCycle", () => {
     expect(await findIncompleteCycle()).toBeNull();
   });
 
+  it("an older unended cycle superseded by a newer one is ended and recorded as stalled (failed), not completed", async () => {
+    rows.iteration_cycles = [
+      cycleRow({ id: "old", startedAt: new Date("2026-12-01T08:00:00Z") }),
+      cycleRow({ id: "new", startedAt: new Date("2026-12-01T09:00:00Z") }),
+    ];
+    const { findIncompleteCycle, deriveCycleState } = await import("./incomplete-cycle.js");
+
+    expect((await findIncompleteCycle())?.id).toBe("new");
+
+    const old = rows.iteration_cycles.find((r) => r.id === "old");
+    expect(old).toMatchObject({ failedNode: "process_stalled", errorCategory: "transient" });
+    expect(old.endedAt).toBeInstanceOf(Date);
+    expect(deriveCycleState(old)).toBe("failed");
+    expect(rows.iteration_cycles.find((r) => r.id === "new").endedAt).toBeNull();
+  });
+
   it("excludeCycleId skips (and never closes) the caller's own pre-inserted row", async () => {
     rows.iteration_cycles = [
       cycleRow({ id: "old", startedAt: new Date("2026-12-01T08:00:00Z") }),
@@ -433,7 +449,8 @@ describe("runOrchestratorCycle with an incomplete previous cycle", () => {
   });
 
   it("the run lock is taken before cycles are inspected (a blocked start changes nothing)", async () => {
-    rows.iteration_cycles = [cycleRow()];
+    // The ghost row would be closed if cycles were inspected before the lock.
+    rows.iteration_cycles = [cycleRow(), cycleRow({ id: "ghost", epicKey: null, startedAt: new Date("2026-12-01T11:00:00Z") })];
     rows.tickets = fiveTickets();
     const { fakePgModule } = await import("../test-support/fake-pg.js");
     const { RUN_LOCK_KEY, RunLockError } = await import("../lib/run-lock.js");
@@ -444,6 +461,7 @@ describe("runOrchestratorCycle with an incomplete previous cycle", () => {
 
     await expect(runOrchestratorCycle(undefined, "full")).rejects.toBeInstanceOf(RunLockError);
     expect(rows.iteration_cycles[0]).toMatchObject({ endedAt: null, failedNode: null });
+    expect(rows.iteration_cycles[1].endedAt).toBeNull();
     await other.end();
   });
 });

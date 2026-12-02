@@ -27,15 +27,28 @@ import { iterationCycles, tickets } from "../db/schema.js";
 import { logAudit } from "../lib/audit-log.js";
 import { logger } from "../lib/logger.js";
 import { closeCycleEpic } from "./close-epic.js";
-import { ABANDONED_CATEGORY, canResume, resumeCycle } from "./resume.js";
+import { canResume, resumeCycle } from "./resume.js";
+import {
+  ABANDONED_CATEGORY,
+  INCOMPLETE_CYCLE_BLOCKED_ERROR_NAME,
+  STALLED_MESSAGE,
+  STALLED_NODE,
+  classifyCycles,
+  isAbandonedCycle,
+} from "./cycle-state.js";
 import type { CompiledCycleGraph } from "./graph.js";
 
 export type IterationCycleRow = typeof iterationCycles.$inferSelect;
 
-/** failedNode recorded for a cycle whose process died without recording a failure. */
-export const STALLED_NODE = "process_stalled";
-export const STALLED_MESSAGE =
-  "The process running this cycle stopped without recording a failure (crash, kill or restart).";
+export {
+  ABANDONED_CATEGORY,
+  STALLED_NODE,
+  STALLED_MESSAGE,
+  classifyCycles,
+  deriveCycleState,
+  isAbandonedCycle,
+  type CycleState,
+} from "./cycle-state.js";
 
 /** How many recent full-mode cycles are inspected for "the previous cycle". */
 const RECENT_FULL_CYCLES = 20;
@@ -49,39 +62,8 @@ export class IncompleteCycleBlockedError extends Error {
     super(
       `Cannot continue incomplete cycle ${cycleId}: ${reason} Or run with --fresh to abandon cycle ${cycleId} and start a new cycle.`,
     );
-    this.name = "IncompleteCycleBlockedError";
+    this.name = INCOMPLETE_CYCLE_BLOCKED_ERROR_NAME;
   }
-}
-
-type ClassifiableRow = Pick<
-  IterationCycleRow,
-  "id" | "mode" | "startedAt" | "endedAt" | "epicKey" | "failedNode" | "errorCategory"
->;
-
-/**
- * Pure decision over cycle rows (the caller has established that no run is
- * alive, i.e. the single-run lock is free or held by the caller):
- * - ghosts: unended rows with nothing to continue — any scan/triage-mode row,
- *   and full-mode rows with no Epic, no tickets and no failure record (a child
- *   that lost the lock race, or died before doing anything).
- * - incomplete: the latest full-mode cycle that has work (Epic, tickets or a
- *   failure record), when it is incomplete and not abandoned. A completed
- *   latest cycle supersedes older incomplete ones (they are not resurrected).
- */
-export function classifyCycles<R extends ClassifiableRow>(
-  rows: R[],
-  ticketCounts: ReadonlyMap<string, number>,
-  opts: { excludeCycleId?: string } = {},
-): { ghosts: R[]; incomplete: R | null } {
-  const candidates = rows.filter((r) => r.id !== opts.excludeCycleId);
-  const hasWork = (r: R) => !!r.epicKey || !!r.failedNode || (ticketCounts.get(r.id) ?? 0) > 0;
-  const ghosts = candidates.filter((r) => !r.endedAt && (r.mode !== "full" || !hasWork(r)));
-  const latest = candidates
-    .filter((r) => r.mode === "full" && hasWork(r))
-    .sort((a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime())[0];
-  const incomplete =
-    latest && latest.errorCategory !== ABANDONED_CATEGORY && (!latest.endedAt || !!latest.failedNode) ? latest : null;
-  return { ghosts, incomplete };
 }
 
 /**
@@ -114,7 +96,7 @@ export async function findIncompleteCycle(opts: { excludeCycleId?: string } = {}
     if (t.cycleId) ticketCounts.set(t.cycleId, (ticketCounts.get(t.cycleId) ?? 0) + 1);
   }
 
-  const { ghosts, incomplete } = classifyCycles(rows, ticketCounts, opts);
+  const { ghosts, incomplete, superseded } = classifyCycles(rows, ticketCounts, opts);
   for (const g of ghosts) {
     logger.info(
       "orchestrate",
@@ -124,6 +106,20 @@ export async function findIncompleteCycle(opts: { excludeCycleId?: string } = {}
       .update(iterationCycles)
       .set({ endedAt: new Date() })
       .where(and(eq(iterationCycles.id, g.id), isNull(iterationCycles.endedAt)));
+  }
+  for (const old of superseded) {
+    logger.warn(
+      "orchestrate",
+      `Ending superseded cycle ${old.id}: it never ended and a newer cycle replaced it — recorded as stalled (failed), not completed.`,
+    );
+    await db
+      .update(iterationCycles)
+      .set(
+        old.failedNode
+          ? { endedAt: new Date() }
+          : { endedAt: new Date(), failedNode: STALLED_NODE, errorCategory: "transient", errorMessage: STALLED_MESSAGE, failedAt: new Date() },
+      )
+      .where(and(eq(iterationCycles.id, old.id), isNull(iterationCycles.endedAt)));
   }
   return incomplete;
 }
@@ -137,7 +133,7 @@ export async function findIncompleteCycle(opts: { excludeCycleId?: string } = {}
 export async function abandonCycle(cycleId: string): Promise<void> {
   const [cycle] = await db.select().from(iterationCycles).where(eq(iterationCycles.id, cycleId));
   if (!cycle) throw new Error(`No iteration_cycles row found for id ${cycleId}`);
-  if (cycle.endedAt && cycle.errorCategory === ABANDONED_CATEGORY) return;
+  if (cycle.endedAt && isAbandonedCycle(cycle)) return;
 
   await closeCycleEpic(cycleId, "abandoned");
   await db

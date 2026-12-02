@@ -3,17 +3,11 @@ import { db } from "../db/client.js";
 import { iterationCycles } from "../db/schema.js";
 import { getTrackerProvider } from "../integrations/tracker/factory.js";
 import { logger } from "../lib/logger.js";
+import { isAbandonedCycle } from "./cycle-state.js";
 import { executeCycleRun, takeRunLock, type CompiledCycleGraph, type CycleMode } from "./graph.js";
 
 type CycleRow = typeof iterationCycles.$inferSelect;
 type ResumableFields = Pick<CycleRow, "failedNode" | "errorCategory" | "errorMessage" | "endedAt"> & { id?: string };
-
-/**
- * errorCategory of a cycle abandoned by "start fresh" (see incomplete-cycle.ts).
- * Keeps failed_node/error_message for history while marking the cycle as not
- * to be continued.
- */
-export const ABANDONED_CATEGORY = "abandoned";
 
 export type ResumeVerdict = { ok: true } | { ok: false; reason: string };
 
@@ -23,7 +17,7 @@ export type ResumeVerdict = { ok: true } | { ok: false; reason: string };
  */
 export function canResume(cycle: ResumableFields, opts: { force?: boolean } = {}): ResumeVerdict {
   const label = cycle.id ? `Cycle ${cycle.id}` : "Cycle";
-  if (cycle.errorCategory === ABANDONED_CATEGORY) {
+  if (isAbandonedCycle(cycle)) {
     return { ok: false, reason: `${label} was abandoned (a fresh cycle was started instead) — there is nothing to resume.` };
   }
   if (!cycle.failedNode) {

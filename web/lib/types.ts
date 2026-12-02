@@ -113,6 +113,7 @@ export interface ActiveRun {
 export interface StartResponse {
   cycleId: string;
   pid: number;
+  /** When this run (process) started — for a continued cycle, the spawn time, not the cycle's start. */
   startedAt: string;
   /** Set when an incomplete previous cycle was continued (cycleId is that cycle) instead of starting a new one. */
   continuedFromCycleId?: string;
