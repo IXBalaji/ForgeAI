@@ -454,18 +454,20 @@ program
 program
   .command("resume <cycleId>")
   .description("Continue a failed cycle from the step that failed (same cycle, Epic and tickets)")
-  .action(async (cycleId: string) => {
+  .option("--force", "resume even though the failure was classified permanent (use once the cause is fixed)")
+  .action(async (cycleId: string, opts: { force?: boolean }) => {
     const [cycle] = await db.select().from(iterationCycles).where(eq(iterationCycles.id, cycleId));
     if (!cycle) {
       logger.error("cli", `No cycle found with id ${cycleId}.`);
       process.exit(1);
     }
-    const verdict = canResume(cycle);
+    const force = opts.force === true;
+    const verdict = canResume(cycle, { force });
     if (!verdict.ok) {
       logger.error("cli", `Cannot resume: ${verdict.reason}`);
       process.exit(1);
     }
-    await resumeCycle(cycleId);
+    await resumeCycle(cycleId, { force });
   });
 
 program.parseAsync(process.argv).catch((err) => {

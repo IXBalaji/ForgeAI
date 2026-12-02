@@ -10,60 +10,78 @@ type ResumableFields = Pick<CycleRow, "failedNode" | "errorCategory" | "errorMes
 
 export type ResumeVerdict = { ok: true } | { ok: false; reason: string };
 
-export function canResume(cycle: ResumableFields): ResumeVerdict {
+/**
+ * `force` bypasses only the permanent-error refusal (the operator says the
+ * cause is fixed); cycles with no recorded failure are always refused.
+ */
+export function canResume(cycle: ResumableFields, opts: { force?: boolean } = {}): ResumeVerdict {
   const label = cycle.id ? `Cycle ${cycle.id}` : "Cycle";
   if (!cycle.failedNode) {
     if (cycle.endedAt) return { ok: false, reason: `${label} completed normally — there is nothing to resume.` };
     return { ok: false, reason: `${label} has no recorded failed step — there is nothing to resume.` };
   }
-  if (cycle.errorCategory === "permanent") {
+  if (cycle.errorCategory === "permanent" && !opts.force) {
     return {
       ok: false,
-      reason: `${label} failed at step "${cycle.failedNode}" with a permanent error: ${cycle.errorMessage ?? "(no message)"}. Fix the cause first (e.g. credentials, configuration or the request itself); resuming would hit the same error.`,
+      reason: `${label} failed at step "${cycle.failedNode}" with a permanent error: ${cycle.errorMessage ?? "(no message)"}. Fix the cause first (e.g. credentials, configuration or the request itself), then re-run with --force once the cause is fixed.`,
     };
   }
   return { ok: true };
 }
 
+export interface ResumeOptions {
+  /** Resume despite a permanent error (the cause has been fixed). */
+  force?: boolean;
+  /** Test seam: supplies the compiled graph. */
+  compileGraph?: () => Promise<CompiledCycleGraph>;
+}
+
 /**
  * Continues a failed cycle from the step that failed (same cycle id, same
- * Epic, same LangGraph thread). Refuses with the canResume reason.
+ * Epic, same LangGraph thread). Refuses with the canResume reason. The epic
+ * is reopened and the failure record cleared only once the checkpoint check
+ * decided the cycle runs again, so a resume that fails in setup keeps the
+ * original failed step.
  */
-export async function resumeCycle(
-  cycleId: string,
-  deps: { compileGraph?: () => Promise<CompiledCycleGraph> } = {},
-): Promise<void> {
+export async function resumeCycle(cycleId: string, opts: ResumeOptions = {}): Promise<void> {
   const [cycle] = await db.select().from(iterationCycles).where(eq(iterationCycles.id, cycleId));
   if (!cycle) throw new Error(`No iteration_cycles row found for id ${cycleId}`);
 
-  const verdict = canResume(cycle);
+  const verdict = canResume(cycle, { force: opts.force });
   if (!verdict.ok) throw new Error(verdict.reason);
-
-  if (cycle.epicClosedAt && cycle.epicKey) {
-    try {
-      await getTrackerProvider().transitionTicket(cycle.epicKey, "To Do");
-      logger.info("orchestrate", `Reopened epic ${cycle.epicKey} for resumed cycle ${cycleId}.`);
-    } catch (err) {
-      logger.warn("orchestrate", `Could not reopen epic ${cycle.epicKey} for cycle ${cycleId}: ${(err as Error)?.message?.slice(0, 200) ?? err}`);
-    }
+  if (opts.force && cycle.errorCategory === "permanent") {
+    logger.warn(
+      "orchestrate",
+      `Forcing resume of cycle ${cycleId} despite a permanent error at step "${cycle.failedNode}" (${cycle.errorMessage ?? "no message"}) — operator says the cause is fixed.`,
+    );
   }
 
-  // endedAt was stamped by the failure path's finally — the cycle is running again.
-  await db
-    .update(iterationCycles)
-    .set({
-      failedNode: null,
-      errorCategory: null,
-      errorMessage: null,
-      errorRequestId: null,
-      failedAt: null,
-      endedAt: null,
-      epicClosedAt: null,
-    })
-    .where(eq(iterationCycles.id, cycleId));
+  const beforeRun = async () => {
+    if (cycle.epicClosedAt && cycle.epicKey) {
+      try {
+        await getTrackerProvider().transitionTicket(cycle.epicKey, "To Do");
+        logger.info("orchestrate", `Reopened epic ${cycle.epicKey} for resumed cycle ${cycleId}.`);
+      } catch (err) {
+        logger.warn("orchestrate", `Could not reopen epic ${cycle.epicKey} for cycle ${cycleId}: ${(err as Error)?.message?.slice(0, 200) ?? err}`);
+      }
+    }
+    // endedAt was stamped by the failure path's finally — the cycle is running again.
+    await db
+      .update(iterationCycles)
+      .set({
+        failedNode: null,
+        errorCategory: null,
+        errorMessage: null,
+        errorRequestId: null,
+        failedAt: null,
+        endedAt: null,
+        epicClosedAt: null,
+      })
+      .where(eq(iterationCycles.id, cycleId));
+  };
 
   await executeCycleRun(cycleId, (cycle.mode as CycleMode | null) ?? "full", {
-    resume: { failedNode: cycle.failedNode },
-    compileGraph: deps.compileGraph,
+    resume: { failedNode: cycle.failedNode, beforeRun },
+    compileGraph: opts.compileGraph,
   });
 }

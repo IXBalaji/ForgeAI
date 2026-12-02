@@ -202,6 +202,7 @@ describe("canResume", () => {
     if (!verdict.ok) {
       expect(verdict.reason).toContain("401 invalid x-api-key");
       expect(verdict.reason).toMatch(/fix the cause/i);
+      expect(verdict.reason).toContain("re-run with --force once the cause is fixed");
     }
   });
 
@@ -222,6 +223,15 @@ describe("canResume", () => {
     for (const kind of ["transient", "rate_limited", "bad_output"]) {
       expect(canResume(cycleRow({ failedNode: "fixNext", errorCategory: kind, endedAt: new Date() }))).toEqual({ ok: true });
     }
+  });
+
+  it("force bypasses only the permanent refusal", async () => {
+    const { canResume } = await import("./resume.js");
+    const permanent = cycleRow({ failedNode: "triage", errorCategory: "permanent", errorMessage: "401", endedAt: new Date() });
+    expect(canResume(permanent).ok).toBe(false);
+    expect(canResume(permanent, { force: true })).toEqual({ ok: true });
+    expect(canResume(cycleRow(), { force: true }).ok).toBe(false);
+    expect(canResume(cycleRow({ endedAt: new Date() }), { force: true }).ok).toBe(false);
   });
 });
 
@@ -312,7 +322,7 @@ describe("resumeCycle", () => {
     const compiled = fakeCompiled({ values: { cycleId: "c1" }, next: ["reviewBranch"] });
     compiled.invoke.mockImplementation(async () => {
       // what the node wrapper records before the error escapes the graph
-      Object.assign(rows.iteration_cycles[0], { failedNode: "mergeBranch", errorCategory: "transient" });
+      Object.assign(rows.iteration_cycles[0], { failedNode: "mergeBranch", errorCategory: "transient", failedAt: new Date() });
       throw new Error("boom");
     });
     const { resumeCycle } = await import("./resume.js");
@@ -320,5 +330,150 @@ describe("resumeCycle", () => {
     await expect(resumeCycle("c1", { compileGraph: async () => compiled })).rejects.toThrow("boom");
     expect(closeCycleEpic).toHaveBeenCalledWith("c1", "failed", expect.objectContaining({ failedNode: "mergeBranch" }));
     expect(rows.iteration_cycles[0].endedAt).toBeInstanceOf(Date);
+  });
+
+  // ── fix round 1 ──
+
+  it("C1: setup throws on resume → original failed step kept, cycle not 'completed', epic untouched", async () => {
+    const closedAt = new Date("2026-12-01");
+    rows.iteration_cycles = [{ ...failed(), epicClosedAt: closedAt }];
+    const { validateConfig } = await import("../lib/preflight.js");
+    vi.mocked(validateConfig).mockImplementationOnce(() => {
+      throw new Error("ETIMEDOUT talking to config store");
+    });
+    const compiled = fakeCompiled({ values: { cycleId: "c1" }, next: ["reviewBranch"] });
+    const { resumeCycle, canResume } = await import("./resume.js");
+
+    await expect(resumeCycle("c1", { compileGraph: async () => compiled })).rejects.toThrow("ETIMEDOUT");
+
+    const row = rows.iteration_cycles[0];
+    expect(row.failedNode).toBe("reviewBranch");
+    expect(row.errorCategory).toBe("transient");
+    expect(row.errorMessage).toContain("ETIMEDOUT");
+    expect(row.endedAt).toBeInstanceOf(Date);
+    expect(row.epicClosedAt).toBe(closedAt);
+    expect(transitionTicket).not.toHaveBeenCalled();
+    expect(compiled.invoke).not.toHaveBeenCalled();
+    expect(canResume(row)).toEqual({ ok: true });
+    expect(closeCycleEpic).toHaveBeenCalledWith("c1", "failed", expect.objectContaining({ failedNode: "reviewBranch" }));
+  });
+
+  it("C1: a resumed graph error not recorded by any node (router/checkpoint/recursion) records the resumed step", async () => {
+    rows.iteration_cycles = [failed()];
+    const compiled = fakeCompiled({ values: { cycleId: "c1" }, next: ["reviewBranch"] });
+    compiled.invoke.mockRejectedValue(Object.assign(new Error("Recursion limit reached"), { name: "GraphRecursionError" }));
+    const { resumeCycle } = await import("./resume.js");
+
+    await expect(resumeCycle("c1", { compileGraph: async () => compiled })).rejects.toThrow("Recursion limit");
+    expect(rows.iteration_cycles[0]).toMatchObject({ failedNode: "reviewBranch", errorCategory: "permanent" });
+    expect(rows.iteration_cycles[0].failedAt).toBeInstanceOf(Date);
+  });
+
+  it("I1: checkpointed worktree missing on disk → normal run of the same cycle", async () => {
+    rows.iteration_cycles = [failed()];
+    const compiled = fakeCompiled({
+      values: { cycleId: "c1", worktreeDir: "/definitely/not/here/forge-wt-xyz", branch: "test/batch-1" },
+      next: ["reviewBranch"],
+    });
+    const { resumeCycle } = await import("./resume.js");
+
+    await resumeCycle("c1", { compileGraph: async () => compiled });
+
+    const [input, config] = compiled.invoke.mock.calls[0];
+    expect(input).toMatchObject({ cycleId: "c1", branch: null, worktreeDir: null, cycleNumber: 0 });
+    expect(config.configurable).toEqual({ thread_id: "c1" });
+    expect(logWarn.mock.calls.some((c) => /no longer exists/i.test(String(c[1])))).toBe(true);
+  });
+
+  it("I1: checkpointed worktree present on disk → continues the thread (null input)", async () => {
+    rows.iteration_cycles = [failed()];
+    const compiled = fakeCompiled({ values: { cycleId: "c1", worktreeDir: process.cwd() }, next: ["reviewBranch"] });
+    const { resumeCycle } = await import("./resume.js");
+    await resumeCycle("c1", { compileGraph: async () => compiled });
+    expect(compiled.invoke.mock.calls[0][0]).toBeNull();
+  });
+
+  it("I2: permanent failure refused without force, resumed with force", async () => {
+    const permanent = () => cycleRow({ failedNode: "triage", errorCategory: "permanent", errorMessage: "401 unauthorized", endedAt: new Date() });
+    rows.iteration_cycles = [permanent()];
+    const compiled = fakeCompiled({ values: { cycleId: "c1" }, next: ["triage"] });
+    const { resumeCycle } = await import("./resume.js");
+
+    await expect(resumeCycle("c1", { compileGraph: async () => compiled })).rejects.toThrow(/--force/);
+    expect(compiled.invoke).not.toHaveBeenCalled();
+
+    await resumeCycle("c1", { force: true, compileGraph: async () => compiled });
+    expect(compiled.invoke).toHaveBeenCalledTimes(1);
+    expect(compiled.invoke.mock.calls[0][0]).toBeNull();
+    expect(logWarn.mock.calls.some((c) => /forcing resume/i.test(String(c[1])))).toBe(true);
+    expect(rows.iteration_cycles[0]).toMatchObject(FAILURE_COLUMNS);
+  });
+
+  it("I3a: finished thread (values, no next) → refused, stale failure columns cleared, nothing re-run", async () => {
+    const endedAt = new Date("2026-12-01");
+    rows.iteration_cycles = [{ ...failed(), endedAt, epicClosedAt: new Date() }];
+    const compiled = fakeCompiled({ values: { cycleId: "c1" }, next: [] });
+    const { resumeCycle, canResume } = await import("./resume.js");
+
+    await expect(resumeCycle("c1", { compileGraph: async () => compiled })).rejects.toThrow(/already finished/);
+
+    const row = rows.iteration_cycles[0];
+    expect(compiled.invoke).not.toHaveBeenCalled();
+    expect(row).toMatchObject(FAILURE_COLUMNS);
+    expect(row.endedAt).toBe(endedAt);
+    expect(transitionTicket).not.toHaveBeenCalled();
+    expect(closeCycleEpic).not.toHaveBeenCalled();
+    const verdict = canResume(row);
+    expect(verdict.ok).toBe(false);
+    if (!verdict.ok) expect(verdict.reason).toMatch(/completed/);
+  });
+});
+
+describe("executeCycleRun (normal run)", () => {
+  it("I3b: clears stale failure columns of an existing cycle row at start", async () => {
+    rows.iteration_cycles = [cycleRow({ failedNode: "release", errorCategory: "transient", errorMessage: "old", errorRequestId: "r", failedAt: new Date() })];
+    let rowAtInvoke: any;
+    const compiled = fakeCompiled({ values: {}, next: [] });
+    compiled.invoke.mockImplementation(async () => { rowAtInvoke = { ...rows.iteration_cycles[0] }; });
+    const { executeCycleRun } = await import("./graph.js");
+
+    await executeCycleRun("c1", "full", { compileGraph: async () => compiled });
+
+    expect(rowAtInvoke).toMatchObject(FAILURE_COLUMNS);
+    expect(compiled.getState).not.toHaveBeenCalled();
+    expect(compiled.invoke.mock.calls[0][0]).toMatchObject({ cycleId: "c1", mode: "full" });
+  });
+
+  it("C1: setup failure on a normal run records failed step 'setup' (never looks completed)", async () => {
+    const { assertRepoReadyForCycle } = await import("../lib/repo-config.js");
+    vi.mocked(assertRepoReadyForCycle).mockRejectedValueOnce(new Error("repo not clean"));
+    const compiled = fakeCompiled({ values: {}, next: [] });
+    const { executeCycleRun } = await import("./graph.js");
+
+    await expect(executeCycleRun("c1", "full", { compileGraph: async () => compiled })).rejects.toThrow("repo not clean");
+    expect(rows.iteration_cycles[0]).toMatchObject({ failedNode: "setup", errorCategory: "permanent" });
+    expect(rows.iteration_cycles[0].endedAt).toBeInstanceOf(Date);
+    expect(closeCycleEpic).toHaveBeenCalledWith("c1", "failed", expect.objectContaining({ failedNode: "setup" }));
+  });
+
+  it("C1: a graph-level error no node recorded records failed step 'graph'", async () => {
+    const compiled = fakeCompiled({ values: {}, next: [] });
+    compiled.invoke.mockRejectedValue(new Error("router exploded"));
+    const { executeCycleRun } = await import("./graph.js");
+
+    await expect(executeCycleRun("c1", "full", { compileGraph: async () => compiled })).rejects.toThrow("router exploded");
+    expect(rows.iteration_cycles[0].failedNode).toBe("graph");
+  });
+
+  it("keeps the node-recorded step when a node failed during this run", async () => {
+    const compiled = fakeCompiled({ values: {}, next: [] });
+    compiled.invoke.mockImplementation(async () => {
+      Object.assign(rows.iteration_cycles[0], { failedNode: "triage", errorCategory: "rate_limited", failedAt: new Date() });
+      throw new Error("429");
+    });
+    const { executeCycleRun } = await import("./graph.js");
+
+    await expect(executeCycleRun("c1", "full", { compileGraph: async () => compiled })).rejects.toThrow("429");
+    expect(rows.iteration_cycles[0]).toMatchObject({ failedNode: "triage", errorCategory: "rate_limited" });
   });
 });

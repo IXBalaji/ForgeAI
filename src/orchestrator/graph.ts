@@ -50,7 +50,7 @@ import { assertTargetRepoConfigured, ensureFreshQaBase, assertRepoReadyForCycle 
 import { validateConfig } from "../lib/preflight.js";
 import { runWithCycleLogger, logger } from "../lib/logger.js";
 import { closeCycleEpic } from "./close-epic.js";
-import { withNodeFailureRecording } from "./node-failure.js";
+import { withNodeFailureRecording, recordCycleFailure } from "./node-failure.js";
 import { redactSecrets } from "../observability/sanitize.js";
 import { categorizeCycleFailure, formatCycleFailedSentinel } from "./failure-category.js";
 import { LABEL_PREFIX, LABEL_PREFIX_SLUG } from "../lib/config.js";
@@ -877,13 +877,37 @@ export async function closeEpicOnFailure(cycleId: string, err: unknown, failedNo
   }
 }
 
-/** The failed step the node wrapper recorded on the cycle row (best-effort). */
-async function readRecordedFailedNode(cycleId: string): Promise<string | null> {
+const FAILURE_COLUMNS_CLEARED = {
+  failedNode: null,
+  errorCategory: null,
+  errorMessage: null,
+  errorRequestId: null,
+  failedAt: null,
+};
+
+/**
+ * Makes sure a failed run leaves a failed step on the row (so the cycle never
+ * looks "completed" and stays resumable) and returns it. If no node recorded a
+ * failure during this run (setup error, router/checkpoint/recursion error, or
+ * a resume that failed before its graph ran), records `fallbackStep` with the
+ * classified error. Best-effort: never throws.
+ */
+async function ensureFailureRecorded(cycleId: string, runStartedAt: Date, fallbackStep: string, err: unknown): Promise<string> {
   try {
     const [row] = await db.select().from(iterationCycles).where(eq(iterationCycles.id, cycleId));
-    return row?.failedNode ?? null;
+    if (row?.failedNode && row.failedAt && row.failedAt.getTime() >= runStartedAt.getTime()) return row.failedNode;
   } catch {
-    return null;
+    /* fall through and record */
+  }
+  await recordCycleFailure(cycleId, fallbackStep, err);
+  return fallbackStep;
+}
+
+/** Thrown when a resume is refused after inspecting the checkpoint — the cycle did not fail. */
+export class ResumeRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ResumeRefusedError";
   }
 }
 
@@ -917,12 +941,16 @@ async function _runOrchestratorCycle(existingCycleId?: string, mode: CycleMode =
 /** Minimal surface of the compiled graph used by executeCycleRun. */
 export interface CompiledCycleGraph {
   invoke(input: unknown, config: Record<string, unknown>): Promise<unknown>;
-  getState(config: { configurable: { thread_id: string } }): Promise<{ next: readonly string[] }>;
+  getState(config: { configurable: { thread_id: string } }): Promise<{ values?: Record<string, unknown>; next: readonly string[] }>;
 }
 
 export interface CycleRunOptions {
   /** Continue the cycle's checkpointed thread from the step that failed. */
-  resume?: { failedNode: string | null };
+  resume?: {
+    failedNode: string | null;
+    /** Runs once the checkpoint check decided the cycle runs again (reopen epic, clear failure columns). */
+    beforeRun?: () => Promise<void>;
+  };
   /** Test seam: supplies the compiled graph instead of PostgresSaver + buildGraph(). */
   compileGraph?: () => Promise<CompiledCycleGraph>;
 }
@@ -952,13 +980,55 @@ async function compileWithCheckpointer(): Promise<CompiledCycleGraph> {
 }
 
 /**
+ * Decides how a resume enters the graph. `null` continues the checkpointed
+ * thread; the fresh initial state restarts the same cycle (no checkpoint, or
+ * the checkpointed worktree is gone — recoverDanglingWork then re-derives
+ * stranded branch work from fix_attempts). A thread that already finished is
+ * refused (ResumeRefusedError).
+ */
+async function resumeInput(compiled: CompiledCycleGraph, cycleId: string, cycleMode: CycleMode, failedNode: string | null) {
+  const fresh = initialCycleState(cycleId, cycleMode);
+  const snapshot = await compiled.getState({ configurable: { thread_id: cycleId } });
+  const values = snapshot?.values ?? {};
+  const next = snapshot?.next ?? [];
+  if (Object.keys(values).length === 0) {
+    logger.warn(
+      "orchestrate",
+      `No checkpoint to resume for cycle ${cycleId} (failed step ${failedNode ?? "unknown"}) — falling back to a normal run of the same cycle; stranded branch work is recovered by recoverDanglingWork.`,
+    );
+    return fresh;
+  }
+  if (next.length === 0) {
+    throw new ResumeRefusedError(`Cannot resume cycle ${cycleId}: this cycle's graph already finished — there is nothing to resume.`);
+  }
+  const worktreeDir = typeof values.worktreeDir === "string" ? values.worktreeDir : null;
+  if (worktreeDir && !existsSync(worktreeDir)) {
+    logger.warn(
+      "orchestrate",
+      `Checkpointed worktree ${worktreeDir} of cycle ${cycleId} no longer exists — falling back to a normal run of the same cycle; recoverDanglingWork re-derives the branch work.`,
+    );
+    return fresh;
+  }
+  logger.info("orchestrate", `Resuming cycle ${cycleId} from failed step ${failedNode ?? next.join(", ")} (checkpoint next: ${next.join(", ")}).`);
+  return null;
+}
+
+/**
  * Shared run setup for starting and resuming a cycle: cycle logger, config
  * check, observability, checkpointer, pipeline context, and the failure path
- * (sentinel, epic close naming the failed step, endedAt).
+ * (sentinel, failed-step record, epic close naming the failed step, endedAt).
  */
 export async function executeCycleRun(cycleId: string, cycleMode: CycleMode, opts: CycleRunOptions = {}): Promise<void> {
   await runWithCycleLogger(cycleId, async () => {
+    const runStartedAt = new Date();
+    let phase: "setup" | "graph" = "setup";
     try {
+      if (!opts.resume) {
+        // A normal run starts the failure record afresh — stale columns would
+        // otherwise let a later "resume" re-run a finished cycle.
+        await db.update(iterationCycles).set(FAILURE_COLUMNS_CLEARED).where(eq(iterationCycles.id, cycleId));
+      }
+
       validateConfig({
         db: true,
         repo: cycleMode !== "scan",
@@ -981,27 +1051,12 @@ export async function executeCycleRun(cycleId: string, cycleMode: CycleMode, opt
 
       const compiled = opts.compileGraph ? await opts.compileGraph() : await compileWithCheckpointer();
 
-      let input: ReturnType<typeof initialCycleState> | null = initialCycleState(cycleId, cycleMode);
-      if (opts.resume) {
-        // No checkpoint → getState returns an empty snapshot (next: []); a
-        // thread that has nothing left to run looks the same. Either way there
-        // is no step to continue, so start the same cycle over — recoverDanglingWork
-        // picks up any branch work stranded by the failure.
-        const snapshot = await compiled.getState({ configurable: { thread_id: cycleId } });
-        if (snapshot?.next?.length) {
-          input = null;
-          logger.info(
-            "orchestrate",
-            `Resuming cycle ${cycleId} from failed step ${opts.resume.failedNode ?? snapshot.next.join(", ")} (checkpoint next: ${snapshot.next.join(", ")}).`,
-          );
-        } else {
-          logger.warn(
-            "orchestrate",
-            `No checkpoint to resume for cycle ${cycleId} (failed step ${opts.resume.failedNode ?? "unknown"}) — falling back to a normal run of the same cycle; stranded branch work is recovered by recoverDanglingWork.`,
-          );
-        }
-      }
+      const input = opts.resume
+        ? await resumeInput(compiled, cycleId, cycleMode, opts.resume.failedNode)
+        : initialCycleState(cycleId, cycleMode);
+      if (opts.resume?.beforeRun) await opts.resume.beforeRun();
 
+      phase = "graph";
       await runWithPipelineContext({ pipeline_run_id: cycleId, cycle_number: 0 }, async () =>
         runIssueResolutionPipeline(async () => {
           await compiled.invoke(input, {
@@ -1015,11 +1070,24 @@ export async function executeCycleRun(cycleId: string, cycleMode: CycleMode, opt
         }),
       );
     } catch (err) {
+      if (err instanceof ResumeRefusedError) {
+        // Not a failure: the graph already finished. Drop the stale failure
+        // record so the cycle reads as completed.
+        logger.error("orchestrate", err.message);
+        try {
+          await db.update(iterationCycles).set(FAILURE_COLUMNS_CLEARED).where(eq(iterationCycles.id, cycleId));
+        } catch (dbErr) {
+          logger.warn("orchestrate", `Could not clear stale failure columns for cycle ${cycleId}: ${(dbErr as Error)?.message ?? dbErr}`);
+        }
+        throw err;
+      }
       const { category, reason } = categorizeCycleFailure(err);
       logger.error("orchestrate", `Cycle ${cycleId} failed (${category}): ${reason}`, err);
       logger.error("orchestrate", formatCycleFailedSentinel(category, reason));
-      // The node wrapper has already recorded the failed step on the row.
-      await closeEpicOnFailure(cycleId, err, await readRecordedFailedNode(cycleId));
+      // Record the failed step BEFORE closing the epic, so the comment names it
+      // and the cycle stays resumable even when no node recorded a failure.
+      const failedNode = await ensureFailureRecorded(cycleId, runStartedAt, opts.resume?.failedNode ?? phase, err);
+      await closeEpicOnFailure(cycleId, err, failedNode);
       throw err;
     } finally {
       await db

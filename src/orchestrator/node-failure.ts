@@ -47,13 +47,17 @@ export function withNodeFailureRecording<S>(
         },
       );
     } catch (err) {
-      await recordNodeFailure(cycleIdOf(state), nodeName, err, attempts);
+      await recordCycleFailure(cycleIdOf(state), nodeName, err, attempts);
       throw err;
     }
   };
 }
 
-async function recordNodeFailure(cycleId: string, nodeName: string, err: unknown, attempts: number): Promise<void> {
+/**
+ * Records the failed step on the cycle row (best-effort: a DB error is only
+ * logged). Shared by the node wrapper and the run-level failure path.
+ */
+export async function recordCycleFailure(cycleId: string, nodeName: string, err: unknown, attempts = 1): Promise<void> {
   const classified = classifyError(err);
   const errorMessage = redactSecrets(classified.message).slice(0, 500);
   logger.error(
