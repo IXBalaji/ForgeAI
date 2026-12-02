@@ -4,12 +4,12 @@ import { readReportDir, aggregateByRule } from "./report-reader.js";
 import { classifyIssues } from "./issue-classifier.js";
 import { buildTicketPayloads } from "./ticket-builder.js";
 import { getTrackerProvider } from "../integrations/tracker/factory.js";
-import { LABEL_PREFIX } from "../lib/config.js";
+import { LABEL_PREFIX, cycleLabel } from "../lib/config.js";
 import { confirmTicketFixed } from "../deploy/deploy-agent.js";
 import { logger } from "../lib/logger.js";
 
 const tracker = getTrackerProvider();
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "../db/client.js";
 import { scanRuns, issues, tickets as ticketsTable } from "../db/schema.js";
 import { categorize } from "./categorize.js";
@@ -62,13 +62,13 @@ function computeFingerprint(ruleId: string, selector: string, pageUrl: string): 
  * reopened with just the still-failing issues so the next fix round doesn't
  * re-attack work that's already proven resolved.
  */
-async function verifyInReviewTickets(epicKey: string | null, freshFingerprints: Set<string>): Promise<void> {
+async function verifyInReviewTickets(cycleId: string | null, freshFingerprints: Set<string>): Promise<void> {
   const inReviewTickets = await db
     .select()
     .from(ticketsTable)
     .where(
-      epicKey
-        ? and(eq(ticketsTable.status, "in_review"), eq(ticketsTable.epicKey, epicKey))
+      cycleId
+        ? and(eq(ticketsTable.status, "in_review"), eq(ticketsTable.cycleId, cycleId))
         : eq(ticketsTable.status, "in_review"),
     );
 
@@ -110,6 +110,8 @@ export async function triageFromReports(opts: {
   dryRun?: boolean;
 }): Promise<TriageFromReportsResult> {
   const reportDir = opts.reportDir ?? path.join(process.cwd(), "a11y-reports");
+  // Legacy callers (no cycleId) operate on cycle-less rows only.
+  const cycleId: string | null = opts.cycleId ?? null;
 
   logger.info(`triage`, `Reading reports from ${reportDir}`);
   const pages = readReportDir(reportDir);
@@ -136,7 +138,7 @@ export async function triageFromReports(opts: {
         }
       }
     }
-    await verifyInReviewTickets(epicKey, freshFingerprints);
+    await verifyInReviewTickets(cycleId, freshFingerprints);
   }
 
   if (aggregated.length === 0) {
@@ -181,81 +183,46 @@ export async function triageFromReports(opts: {
     if (!opts.dryRun) {
       const category = categorize(payload.classified.ruleId);
 
-      let [existingForJira] = await db
+      // Tickets belong to exactly one cycle. The only ticket this payload may
+      // reuse is this cycle's still-unresolved ticket for the same category
+      // (the loop re-triages after each merge, so reuse within a cycle is what
+      // prevents duplicates). Tickets from other cycles — open or done, in the
+      // DB or in Jira — are never reopened, matched or updated. Legacy callers
+      // without a cycleId only match other cycle-less (legacy) rows.
+      // This single lookup drives both the Jira decision and the DB merge
+      // below so the two cannot disagree.
+      const [existingTicket] = await db
         .select()
         .from(ticketsTable)
-        .where(and(eq(ticketsTable.category, category), inArray(ticketsTable.status, ["open", "in_progress", "in_review"])));
+        .where(
+          and(
+            cycleId ? eq(ticketsTable.cycleId, cycleId) : isNull(ticketsTable.cycleId),
+            eq(ticketsTable.category, category),
+            inArray(ticketsTable.status, ["open", "in_progress", "in_review"]),
+          ),
+        );
 
-      if (!existingForJira) {
-        const [doneTicket] = await db
-          .select()
-          .from(ticketsTable)
-          .where(and(eq(ticketsTable.category, category), eq(ticketsTable.status, "done")));
-        if (doneTicket) {
-          await db.update(ticketsTable).set({ status: "open", issueIds: [], epicKey }).where(eq(ticketsTable.id, doneTicket.id));
-          if (doneTicket.jiraKey) {
-            await tracker.transitionTicket(doneTicket.jiraKey, "To Do");
-          }
-          logger.info(`triage`, `Reopened previously-done ticket ${doneTicket.jiraKey ?? doneTicket.id} for category "${category}" — violation resurfaced`);
-          existingForJira = { ...doneTicket, status: "open", issueIds: [], epicKey };
-        }
-      }
+      const labels = cycleId ? [...payload.labels, cycleLabel(cycleId)] : payload.labels;
+      const priority = payload.priority as "P1" | "P2" | "P3" | "P4" | undefined;
 
-      if (existingForJira?.jiraKey) {
-        jiraKey = existingForJira.jiraKey;
+      if (existingTicket?.jiraKey) {
+        jiraKey = existingTicket.jiraKey;
         try {
-          await tracker.updateTicket({
-            key: jiraKey,
-            summary: payload.summary,
-            description: payload.description,
-            labels: payload.labels,
-            priority: payload.priority as "P1" | "P2" | "P3" | "P4" | undefined,
-          });
-          logger.info(`triage`, `Updated existing Jira ticket ${jiraKey} for category "${category}" with fresh scan data`);
+          await tracker.updateTicket({ key: jiraKey, summary: payload.summary, description: payload.description, labels, priority });
+          logger.info(`triage`, `Updated this cycle's Jira ticket ${jiraKey} for category "${category}" with fresh scan data`);
         } catch (err) {
           logger.warn(`triage`, `Failed to update ${jiraKey}: ${(err as Error).message}`);
         }
       } else {
-        let existingJiraKey = await tracker.findExisting({
-          summaryPrefix: `[${LABEL_PREFIX}] A11y: ${payload.classified.help}`,
-          labels: payload.labels,
-        });
-        if (!existingJiraKey) {
-          existingJiraKey = await tracker.findExisting({
-            summaryPrefix: `[${LABEL_PREFIX}] ${category}`,
-            labels: payload.labels,
-          });
-        }
-
-        if (existingJiraKey) {
-          jiraKey = existingJiraKey;
-          try {
-            await tracker.updateTicket({
-              key: jiraKey,
-              summary: payload.summary,
-              description: payload.description,
-              labels: payload.labels,
-              priority: payload.priority as "P1" | "P2" | "P3" | "P4" | undefined,
-            });
-            logger.info(`triage`, `Found and updated existing Jira ticket ${jiraKey} for category "${category}"`);
-          } catch (err) {
-            logger.warn(`triage`, `Failed to update ${jiraKey}: ${(err as Error).message}`);
+        // No ticket for this category in this cycle yet (or its Jira create
+        // failed earlier) — file a fresh one under the cycle's Epic.
+        try {
+          jiraKey = await tracker.createTicket({ epicKey, summary: payload.summary, description: payload.description, labels, priority });
+          if (jiraKey) {
+            logger.info(`triage`, `Created ${jiraKey}: ${payload.summary}`);
           }
-        } else {
-          try {
-            jiraKey = await tracker.createTicket({
-              epicKey,
-              summary: payload.summary,
-              description: payload.description,
-              labels: payload.labels,
-              priority: payload.priority as "P1" | "P2" | "P3" | "P4" | undefined,
-            });
-            if (jiraKey) {
-              logger.info(`triage`, `Created ${jiraKey}: ${payload.summary}`);
-            }
-          } catch (err) {
-            logger.error(`triage`, `Failed to create Jira ticket: ${(err as Error).message}`);
-          }
+        } catch (err) {
+          logger.error(`triage`, `Failed to create Jira ticket: ${(err as Error).message}`);
         }
       }
 
@@ -289,6 +256,11 @@ export async function triageFromReports(opts: {
                 .where(eq(issues.fingerprint, fingerprint))
                 .limit(1);
               if (existing) {
+                // Fingerprints are globally unique, so a recurring violation
+                // maps to a row created in an earlier cycle (possibly marked
+                // resolved). Claiming it for this cycle's ticket makes it
+                // outstanding work again.
+                await db.update(issues).set({ status: "ticketed" }).where(eq(issues.id, existing.id));
                 issueIds.push(existing.id);
                 logger.info(`triage`, `Reusing existing issue ${existing.id} for fingerprint ${fingerprint.slice(0, 8)}`);
               }
@@ -299,19 +271,23 @@ export async function triageFromReports(opts: {
         }
       }
 
-      const [existingTicket] = await db
-        .select()
-        .from(ticketsTable)
-        .where(and(eq(ticketsTable.category, category), inArray(ticketsTable.status, ["open", "in_progress", "in_review"])));
-
       if (existingTicket) {
-        const mergedIds = [...new Set([...(existingTicket.issueIds as string[]), ...issueIds])];
-        await db.update(ticketsTable).set({ issueIds: mergedIds, epicKey }).where(eq(ticketsTable.id, existingTicket.id));
+        const mergedIds = [...new Set([...((existingTicket.issueIds as string[] | null) ?? []), ...issueIds])];
+        await db
+          .update(ticketsTable)
+          .set({
+            issueIds: mergedIds,
+            epicKey: epicKey ?? existingTicket.epicKey,
+            // Back-fill a Jira key created just now for a row whose earlier create failed.
+            jiraKey: existingTicket.jiraKey ?? jiraKey,
+          })
+          .where(eq(ticketsTable.id, existingTicket.id));
         logger.info(`triage`, `Merged ${issueIds.length} issue(s) into existing ticket ${existingTicket.jiraKey ?? existingTicket.id} (category: ${category}, total: ${mergedIds.length})`);
       } else if (issueIds.length > 0 || jiraKey) {
         await db.insert(ticketsTable).values({
           jiraKey,
           epicKey,
+          cycleId,
           category,
           issueIds,
           status: "open",
