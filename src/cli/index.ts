@@ -136,7 +136,7 @@ program
   .action(async (opts) => {
     const cycleId = opts.cycle ?? (await db.insert(iterationCycles).values({ cycleNumber: 0 }).returning())[0].id;
     const epicKey = await tracker.ensureEpic(cycleId);
-    const result = await withSpan("agent.triage", () => runTriageAgent(opts.scanRun, epicKey));
+    const result = await withSpan("agent.triage", () => runTriageAgent(opts.scanRun, epicKey, cycleId));
     console.log(JSON.stringify({ cycleId, ...result }, null, 2));
   });
 

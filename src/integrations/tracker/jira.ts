@@ -234,6 +234,7 @@ export class JiraAdapter implements TrackerProvider {
       descriptionMarkdown: adfToMarkdown(raw.fields?.description),
       priority: raw.fields?.priority?.name,
       parentKey: raw.fields?.parent?.key ?? null,
+      labels: raw.fields?.labels ?? [],
     }));
   }
 }

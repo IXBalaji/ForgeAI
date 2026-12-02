@@ -1,13 +1,17 @@
-import { eq, and, inArray } from "drizzle-orm";
+import { eq, and, inArray, isNull } from "drizzle-orm";
 import { traceable } from "langsmith/traceable";
 import { db } from "../db/client.js";
 import { issues, tickets } from "../db/schema.js";
 import { getTrackerProvider } from "../integrations/tracker/factory.js";
-import { LABEL_PREFIX } from "../lib/config.js";
+import { LABEL_PREFIX, cycleLabel } from "../lib/config.js";
 import { categorize } from "./categorize.js";
 import { logger } from "../lib/logger.js";
 
 const tracker = getTrackerProvider();
+
+const UNRESOLVED_STATUSES: string[] = ["open", "in_progress", "in_review"];
+/** Held out of the fix loop; re-triage leaves these untouched. */
+const HELD_STATUSES: string[] = ["parked", "flagged"];
 
 export interface TriageResult {
   ticketsCreated: number;
@@ -72,7 +76,7 @@ function buildTicketMarkdown(params: {
   return lines.join("\n");
 }
 
-async function _runTriageAgent(scanRunId: string, epicKey: string | null): Promise<TriageResult> {
+async function _runTriageAgent(scanRunId: string, epicKey: string | null, cycleId: string | null): Promise<TriageResult> {
   const openIssues = await db.select().from(issues).where(
     and(eq(issues.scanRunId, scanRunId), eq(issues.status, "open")),
   );
@@ -87,24 +91,34 @@ async function _runTriageAgent(scanRunId: string, epicKey: string | null): Promi
   let ticketsUpdated = 0;
 
   for (const [category, categoryIssues] of byCategory) {
-    let [existing] = await db
+    // One ticket per category per cycle, matched in ANY status. Tickets of
+    // other cycles are never matched, reopened or updated. Cycle-less callers
+    // only match cycle-less rows.
+    const cycleTickets = await db
       .select()
       .from(tickets)
-      .where(and(eq(tickets.category, category), inArray(tickets.status, ["open", "in_progress", "in_review"])));
+      .where(and(cycleId ? eq(tickets.cycleId, cycleId) : isNull(tickets.cycleId), eq(tickets.category, category)));
+    let existing =
+      cycleTickets.find((t) => UNRESOLVED_STATUSES.includes(t.status)) ??
+      cycleTickets.find((t) => HELD_STATUSES.includes(t.status)) ??
+      cycleTickets.find((t) => t.status === "done");
 
-    if (!existing) {
-      const [doneTicket] = await db
-        .select()
-        .from(tickets)
-        .where(and(eq(tickets.category, category), eq(tickets.status, "done")));
-      if (doneTicket) {
-        await db.update(tickets).set({ status: "open", issueIds: [], epicKey }).where(eq(tickets.id, doneTicket.id));
-        if (doneTicket.jiraKey) {
-          await tracker.transitionTicket(doneTicket.jiraKey, "To Do");
+    if (existing && HELD_STATUSES.includes(existing.status)) {
+      logger.info(`triage`, `Category "${category}" is ${existing.status} in this cycle (${existing.jiraKey ?? existing.id}) — skipped, no new ticket filed`);
+      continue;
+    }
+
+    if (existing?.status === "done") {
+      await db.update(tickets).set({ status: "open", issueIds: [], epicKey }).where(eq(tickets.id, existing.id));
+      if (existing.jiraKey) {
+        try {
+          await tracker.transitionTicket(existing.jiraKey, "To Do");
+        } catch (err) {
+          logger.warn(`triage`, `Failed to transition ${existing.jiraKey} to To Do: ${(err as Error).message}`);
         }
-        logger.info(`triage`, `Reopened previously-done ticket ${doneTicket.jiraKey ?? doneTicket.id} for category "${category}" — violation resurfaced`);
-        existing = { ...doneTicket, status: "open", issueIds: [], epicKey };
       }
+      logger.info(`triage`, `Reopened this cycle's done ticket ${existing.jiraKey ?? existing.id} for category "${category}" — violation resurfaced`);
+      existing = { ...existing, status: "open", issueIds: [], epicKey };
     }
 
     const newIssueIds = categoryIssues.map((i) => i.id);
@@ -114,6 +128,7 @@ async function _runTriageAgent(scanRunId: string, epicKey: string | null): Promi
     const highestSeverity = computeHighestSeverity(severityCounts);
     const priorityMap: Record<string, string> = { critical: "P1", serious: "P2", moderate: "P3", minor: "P4" };
     const wcagRules = [...new Set(categoryIssues.map((i) => i.wcagRule))];
+    const labels = [LABEL_PREFIX, ...wcagRules.map((r) => `a11y:${r}`), ...(cycleId ? [cycleLabel(cycleId)] : [])];
 
     const descriptionMarkdown = buildTicketMarkdown({ category, categoryIssues, severityCounts, highestSeverity });
 
@@ -127,7 +142,7 @@ async function _runTriageAgent(scanRunId: string, epicKey: string | null): Promi
             key: existing.jiraKey,
             summary: `[${LABEL_PREFIX}] ${category}`,
             description: descriptionMarkdown,
-            labels: [LABEL_PREFIX, ...wcagRules.map((r) => `a11y:${r}`)],
+            labels,
             priority: priorityMap[highestSeverity] as "P1" | "P2" | "P3" | "P4" | undefined,
           });
           logger.info(`triage`, `Updated Jira ticket ${existing.jiraKey} for category "${category}" with ${mergedIssueIds.length} issue(s)`);
@@ -143,7 +158,7 @@ async function _runTriageAgent(scanRunId: string, epicKey: string | null): Promi
           epicKey,
           summary: `[${LABEL_PREFIX}] ${category}`,
           description: descriptionMarkdown,
-          labels: [LABEL_PREFIX, ...wcagRules.map((r) => `a11y:${r}`)],
+          labels,
           priority: priorityMap[highestSeverity] as "P1" | "P2" | "P3" | "P4" | undefined,
         });
       } catch (err) {
@@ -153,6 +168,7 @@ async function _runTriageAgent(scanRunId: string, epicKey: string | null): Promi
       await db.insert(tickets).values({
         jiraKey,
         epicKey,
+        cycleId,
         category,
         issueIds: newIssueIds,
         status: "open",

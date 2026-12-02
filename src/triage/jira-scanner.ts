@@ -4,7 +4,7 @@ import { getTrackerProvider } from "../integrations/tracker/factory.js";
 import type { TrackerIssue } from "../integrations/tracker/types.js";
 import { runAgentTrace } from "../observability/agent-tracing.js";
 import { db } from "../db/client.js";
-import { scanRuns, issues, tickets } from "../db/schema.js";
+import { scanRuns, issues, tickets, iterationCycles } from "../db/schema.js";
 import { categorize } from "./categorize.js";
 import { logger } from "../lib/logger.js";
 
@@ -106,8 +106,24 @@ async function _syncJiraTickets(opts: {
         }
       }
 
+      let cycleId: string | null = null;
+      const cycleLabelMatch = (trackerIssue.labels ?? []).map((l) => l.match(/^cycle-(.+)$/)).find(Boolean);
+      if (cycleLabelMatch) {
+        const [cycleRow] = await db
+          .select({ id: iterationCycles.id })
+          .from(iterationCycles)
+          .where(eq(iterationCycles.id, cycleLabelMatch[1]))
+          .limit(1);
+        if (cycleRow) {
+          cycleId = cycleRow.id;
+        } else {
+          logger.info(`sync:jira`, `${jiraKey} has label ${cycleLabelMatch[0]} but no such cycle exists — leaving cycleId null`);
+        }
+      }
+
       await db.insert(tickets).values({
         jiraKey,
+        cycleId,
         epicKey: trackerIssue.parentKey ?? null,
         category: categorize(parsed.ruleId),
         issueIds,

@@ -44,4 +44,5 @@ export interface TrackerIssue {
   descriptionMarkdown: string;
   priority?: string;
   parentKey?: string | null;
+  labels: string[];
 }
