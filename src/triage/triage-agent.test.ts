@@ -6,7 +6,9 @@ vi.mock("langsmith/traceable", () => ({ traceable: (fn: any) => fn }));
 const TICKETS_TABLE = { __name: "tickets", id: "id", category: "category", status: "status", cycleId: "cycleId" };
 const ISSUES_TABLE = { __name: "issues", id: "id", scanRunId: "scanRunId", status: "status" };
 
-vi.mock("../db/schema.js", () => ({ issues: ISSUES_TABLE, tickets: TICKETS_TABLE }));
+const HISTORY_TABLE = { __name: "ticket_status_history" };
+const historyRows: any[] = [];
+vi.mock("../db/schema.js", () => ({ issues: ISSUES_TABLE, tickets: TICKETS_TABLE, ticketStatusHistory: HISTORY_TABLE }));
 vi.mock("../lib/config.js", () => ({
   LABEL_PREFIX: "TEST",
   cycleLabel: (cycleId: string) => `cycle-${cycleId}`,
@@ -43,8 +45,13 @@ function buildFakeDb(state: FakeState) {
     }),
     insert: (table: any) => ({
       values: (values: any) => {
-        rowsOf(table).push({ id: `new-${++seq}`, ...values });
-        return Promise.resolve();
+        if (table === HISTORY_TABLE) {
+          historyRows.push(values);
+          return Promise.resolve();
+        }
+        const row = { id: `new-${++seq}`, ...values };
+        rowsOf(table).push(row);
+        return Object.assign(Promise.resolve(), { returning: () => Promise.resolve([{ id: row.id }]) });
       },
     }),
   };
@@ -60,6 +67,7 @@ describe("runTriageAgent — cycle scoping", () => {
   });
 
   beforeEach(() => {
+    historyRows.length = 0;
     vi.resetModules();
     trackerMock = {
       createTicket: vi.fn().mockResolvedValue("NEW-1"),
@@ -89,6 +97,9 @@ describe("runTriageAgent — cycle scoping", () => {
     expect(b).toHaveLength(1);
     expect(b[0]).toMatchObject({ jiraKey: "NEW-1", status: "open", issueIds: ["issue-1"] });
     expect(result.ticketsCreated).toBe(1);
+    expect(historyRows).toEqual([
+      expect.objectContaining({ ticketId: b[0].id, cycleId: "cycle-B", fromStatus: null, toStatus: "open", actor: "triage", note: "created" }),
+    ]);
   });
 
   it("merges into this cycle's open ticket", async () => {
@@ -110,6 +121,9 @@ describe("runTriageAgent — cycle scoping", () => {
     expect(trackerMock.updateTicket).toHaveBeenCalledWith(expect.objectContaining({ key: "AB-2" }));
     expect(state.ticketRows).toHaveLength(1);
     expect(state.ticketRows[0]).toMatchObject({ status: "open", issueIds: ["issue-1"] });
+    expect(historyRows).toEqual([
+      expect.objectContaining({ ticketId: "t-B", cycleId: "cycle-B", fromStatus: "done", toStatus: "open", actor: "triage" }),
+    ]);
   });
 
   for (const held of ["parked", "flagged"]) {

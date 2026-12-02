@@ -4,6 +4,7 @@ import { getTrackerProvider } from "../integrations/tracker/factory.js";
 import type { TrackerIssue } from "../integrations/tracker/types.js";
 import { runAgentTrace } from "../observability/agent-tracing.js";
 import { db } from "../db/client.js";
+import { insertTicket } from "../lib/ticket-status.js";
 import { scanRuns, issues, tickets, iterationCycles } from "../db/schema.js";
 import { categorize } from "./categorize.js";
 import { logger } from "../lib/logger.js";
@@ -121,14 +122,14 @@ async function _syncJiraTickets(opts: {
         }
       }
 
-      await db.insert(tickets).values({
+      await insertTicket({
         jiraKey,
         cycleId,
         epicKey: trackerIssue.parentKey ?? null,
         category: categorize(parsed.ruleId),
         issueIds,
         status: "open",
-      });
+      }, "orchestrator");
 
       synced++;
       logger.info(`sync:jira`, `Synced ${jiraKey}: ${parsed.ruleId} (${issueIds.length} issue(s))`);

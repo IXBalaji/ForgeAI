@@ -17,11 +17,13 @@ const TICKETS_TABLE = {
 };
 const ISSUES_TABLE = { __name: "issues", id: "id", fingerprint: "fingerprint", status: "status" };
 const SCAN_RUNS_TABLE = { __name: "scan_runs", id: "id" };
+const HISTORY_TABLE = { __name: "ticket_status_history" };
 
 vi.mock("../db/schema.js", () => ({
   scanRuns: SCAN_RUNS_TABLE,
   issues: ISSUES_TABLE,
   tickets: TICKETS_TABLE,
+  ticketStatusHistory: HISTORY_TABLE,
 }));
 vi.mock("../lib/config.js", () => ({
   LABEL_PREFIX: "TEST",
@@ -46,6 +48,7 @@ interface FakeState {
   issueRows: any[];
   ticketUpdates: Array<{ where: any; values: any }>;
   issueUpdates: Array<{ where: any; values: any }>;
+  historyRows?: any[];
 }
 
 function buildFakeDb(state: FakeState) {
@@ -88,10 +91,14 @@ function buildFakeDb(state: FakeState) {
             }),
           };
         }
-        // tickets: awaited directly
+        if (table === HISTORY_TABLE) {
+          (state.historyRows ??= []).push(values);
+          return Promise.resolve();
+        }
+        // tickets: awaitable, with .returning({ id }) for the creation history row
         const row = { id: `ticket-new-${++seq}`, ...values };
         state.ticketRows.push(row);
-        return Promise.resolve();
+        return Object.assign(Promise.resolve(), { returning: () => Promise.resolve([{ id: row.id }]) });
       },
     }),
   };
@@ -173,6 +180,9 @@ describe("triageFromReports — per-ticket fingerprint verification", () => {
       expect.objectContaining({ values: { status: "open", issueIds: ["issue-still-failing"] } }),
     );
     expect(trackerMock.transitionTicket).toHaveBeenCalledWith("AB-1", "To Do");
+    expect(state.historyRows).toEqual([
+      expect.objectContaining({ ticketId: "ticket-1", cycleId: "cycle-1", fromStatus: "in_review", toStatus: "open", actor: "triage" }),
+    ]);
   });
 
   it("verify only touches in_review tickets of this cycle", async () => {
@@ -317,6 +327,9 @@ describe("triageFromReports — per-cycle ticket filing", () => {
     );
     expect(state.ticketRows).toHaveLength(1);
     expect(state.ticketRows[0]).toMatchObject({ cycleId: "c1", epicKey: "EPIC-C1", jiraKey: "NEW-1", status: "open" });
+    expect(state.historyRows).toEqual([
+      expect.objectContaining({ ticketId: state.ticketRows[0].id, cycleId: "c1", fromStatus: null, toStatus: "open", actor: "triage", note: "created" }),
+    ]);
   });
 
   it("done ticket in this cycle whose violation resurfaces is reopened — createTicket not called", async () => {
@@ -339,6 +352,9 @@ describe("triageFromReports — per-cycle ticket filing", () => {
     expect(state.ticketRows[0].issueIds).toHaveLength(1);
     expect(state.ticketRows[0].issueIds).not.toContain("issue-gone");
     expect(result.dbSync.ticketsCreated).toBe(0);
+    expect(state.historyRows).toEqual([
+      expect.objectContaining({ ticketId: "ticket-1", cycleId: "cycle-1", fromStatus: "done", toStatus: "open", actor: "triage", note: "violation resurfaced" }),
+    ]);
   });
 
   for (const held of ["parked", "flagged"]) {

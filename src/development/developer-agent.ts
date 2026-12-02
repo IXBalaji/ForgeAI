@@ -193,7 +193,7 @@ async function _runDeveloperAgent(ticketId: string): Promise<DeveloperResult> {
     try { if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do"); } catch (err) {
       logger.warn(`developer`, `Failed to transition ${ticket?.jiraKey} to To Do:`, (err as Error).message?.slice(0, 200));
     }
-    await setTicketStatus(ticketId, "open", "developer", "fix did not produce a commit");
+    await setTicketStatus(ticketId, "open", "developer", "no resolvable issues for ticket");
     const cleanupLock = await gitRepoMutex.acquire();
     try {
       await run("git", ["worktree", "remove", "--force", worktreeDir], TARGET_REPO_PATH);
@@ -303,7 +303,7 @@ async function _runDeveloperAgent(ticketId: string): Promise<DeveloperResult> {
             try { if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do"); } catch (jiraErr) {
               logger.warn(`developer`, `Failed to transition ${ticket?.jiraKey} to To Do:`, (jiraErr as Error).message?.slice(0, 200));
             }
-            await setTicketStatus(ticketId, "open", "developer", "fix did not produce a commit");
+            await setTicketStatus(ticketId, "open", "developer", "push failed after retries");
             throw err;
           }
           const delay = Math.min(1000 * 2 ** pushAttempt, 10000);
@@ -321,7 +321,7 @@ async function _runDeveloperAgent(ticketId: string): Promise<DeveloperResult> {
       try { if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do"); } catch (err) {
         logger.warn(`developer`, `Failed to transition ${ticket?.jiraKey} to To Do:`, (err as Error).message?.slice(0, 200));
       }
-      await setTicketStatus(ticketId, "open", "developer", "fix did not produce a commit");
+      await setTicketStatus(ticketId, "open", "developer", "no commit produced");
     } else {
       const [attempt] = await db
         .insert(fixAttempts)
@@ -389,7 +389,7 @@ async function _fixTicketOnBranch(ticketId: string, worktreeDir: string): Promis
     try { if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do"); } catch (err) {
       logger.warn(`developer`, `Failed to transition ${ticket?.jiraKey} to To Do:`, (err as Error).message?.slice(0, 200));
     }
-    await setTicketStatus(ticketId, "open", "developer", "fix did not produce a commit");
+    await setTicketStatus(ticketId, "open", "developer", "no resolvable issues for ticket");
     return { ticketId, commitSha: null, jiraKey: ticket?.jiraKey ?? null };
   }
 
@@ -426,7 +426,7 @@ async function _fixTicketOnBranch(ticketId: string, worktreeDir: string): Promis
     try { if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do"); } catch (err) {
       logger.warn(`developer`, `Failed to transition ${ticket?.jiraKey} to To Do:`, (err as Error).message?.slice(0, 200));
     }
-    await setTicketStatus(ticketId, "open", "developer", "fix did not produce a commit");
+    await setTicketStatus(ticketId, "open", "developer", "agent made no file changes");
     return { ticketId, commitSha: null, jiraKey: ticket?.jiraKey ?? null };
   }
 

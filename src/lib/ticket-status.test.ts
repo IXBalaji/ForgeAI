@@ -45,3 +45,40 @@ describe("setTicketStatus", () => {
     expect(fake.state.updates).toHaveLength(2);
   });
 });
+
+describe("ticket creation history", () => {
+  it("recordTicketCreated writes a null -> open row and never throws", async () => {
+    const { recordTicketCreated } = await import("./ticket-status.js");
+    await recordTicketCreated("t9", "c1", "triage");
+    expect(fake.state.inserts).toEqual([
+      { table: "ticket_status_history", values: { ticketId: "t9", cycleId: "c1", fromStatus: null, toStatus: "open", actor: "triage", note: "created" } },
+    ]);
+    fake.state.failInsertFor.add("ticket_status_history");
+    await expect(recordTicketCreated("t9", "c1", "triage")).resolves.toBeUndefined();
+    expect(logWarn).toHaveBeenCalled();
+  });
+
+  it("insertTicket inserts the row, then records creation using the returned id", async () => {
+    const calls: any[] = [];
+    const db = {
+      insert: (table: any) => ({
+        values: (v: any) => {
+          calls.push(v);
+          return Object.assign(Promise.resolve(), { returning: () => Promise.resolve([{ id: "new-1" }]) });
+        },
+      }),
+    };
+    fake = { db, state: fake.state } as any;
+    const { insertTicket } = await import("./ticket-status.js");
+    await insertTicket({ category: "c", cycleId: "c1", status: "open" } as any, "orchestrator");
+    expect(calls[0]).toMatchObject({ category: "c", status: "open" });
+    expect(calls[1]).toMatchObject({ ticketId: "new-1", cycleId: "c1", fromStatus: null, toStatus: "open", actor: "orchestrator", note: "created" });
+  });
+
+  it("insertTicket tolerates a db that returns no row (no history, no throw)", async () => {
+    const { insertTicket } = await import("./ticket-status.js");
+    await expect(insertTicket({ category: "c", cycleId: null } as any, "triage")).resolves.toBeUndefined();
+    expect(fake.state.inserts).toHaveLength(1); // only the ticket insert
+    expect(fake.state.inserts[0].table).toBe("tickets");
+  });
+});

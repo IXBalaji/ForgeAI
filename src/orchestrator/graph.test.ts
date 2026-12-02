@@ -36,6 +36,7 @@ vi.mock("../db/schema.js", () => ({
   iterationCycles: CYCLES_TABLE,
   fixAttempts: FIX_ATTEMPTS_TABLE,
   reportsGenerated: { __name: "reports_generated", cycleId: "cycleId", type: "type" },
+  ticketStatusHistory: { __name: "ticket_status_history" },
 }));
 
 type Pred = (row: any) => boolean;
@@ -63,6 +64,12 @@ function buildFakeDb(state: FakeDbState) {
       from: (table: any) => ({
         where: (pred?: Pred) => Promise.resolve(rowsOf(table).filter((r) => (pred ? pred(r) : true))),
       }),
+    }),
+    insert: (table: any) => ({
+      values: (values: any) => {
+        (state.rows[table.__name] ??= []).push(values);
+        return Promise.resolve();
+      },
     }),
     update: (table: any) => ({
       set: (values: any) => ({
@@ -306,5 +313,65 @@ describe("epic close wiring", () => {
     closeCycleEpic.mockRejectedValue(new Error("kaput"));
     const { closeEpicOnFailure } = await import("./graph.js");
     await expect(closeEpicOnFailure("c1", new Error("orig"))).resolves.toBeUndefined();
+  });
+});
+
+describe("ticket status history at graph call sites", () => {
+  beforeEach(() => {
+    vi.resetModules();
+  });
+
+  it("cleanup resets only this run's in_progress tickets to open and records orchestrator history", async () => {
+    const state: FakeDbState = {
+      rows: {
+        tickets: [
+          { id: "a", cycleId: "cycle-1", status: "in_progress" },
+          { id: "b", cycleId: "cycle-1", status: "in_review" },
+          { id: "c", cycleId: "cycle-1", status: "in_progress" }, // not part of this run's batch
+        ],
+      },
+      updates: [],
+    };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+    const { cleanupNode } = await import("./graph.js");
+
+    await cleanupNode({ cycleId: "cycle-1", reviewVerdict: "approved", retryCount: 0, openTicketIds: ["a", "b"], fixedTicketIds: ["b"], branch: "x", worktreeDir: null } as any);
+
+    expect(state.rows.tickets.map((t) => [t.id, t.status])).toEqual([["a", "open"], ["b", "in_review"], ["c", "in_progress"]]);
+    expect(state.rows.ticket_status_history).toEqual([
+      expect.objectContaining({ ticketId: "a", cycleId: "cycle-1", fromStatus: "in_progress", toStatus: "open", actor: "orchestrator" }),
+    ]);
+  });
+
+  it("fixNext rolls a ticket back to open with developer history when the fix throws", async () => {
+    const state: FakeDbState = {
+      rows: { tickets: [{ id: "t1", cycleId: "cycle-1", status: "in_progress", jiraKey: null }] },
+      updates: [],
+    };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+    const developer = await import("../development/developer-agent.js");
+    (developer.fixTicketOnBranch as any).mockRejectedValueOnce(new Error("boom"));
+    const { fixNextNode } = await import("./graph.js");
+
+    const result = await fixNextNode({ cycleId: "cycle-1", openTicketIds: ["t1"], currentTicketIndex: 0, fixedTicketIds: [], worktreeDir: "/w" } as any);
+
+    expect(result).toEqual({ currentTicketIndex: 1 });
+    expect(state.rows.tickets[0].status).toBe("open");
+    expect(state.rows.ticket_status_history).toEqual([
+      expect.objectContaining({ ticketId: "t1", fromStatus: "in_progress", toStatus: "open", actor: "developer", note: "fix threw an error" }),
+    ]);
+  });
+
+  it("recoverDanglingWork resets an orphaned in_progress ticket with orchestrator history", async () => {
+    const state: FakeDbState = {
+      rows: { tickets: [{ id: "mine-1", cycleId: "cycle-1", status: "in_progress", jiraKey: "A-3" }], fix_attempts: [] },
+      updates: [],
+    };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+    const { recoverDanglingWorkNode } = await import("./graph.js");
+    await recoverDanglingWorkNode({ cycleId: "cycle-1", mode: "full", epicKey: null } as any);
+    expect(state.rows.ticket_status_history).toEqual([
+      expect.objectContaining({ ticketId: "mine-1", fromStatus: "in_progress", toStatus: "open", actor: "orchestrator" }),
+    ]);
   });
 });

@@ -11,7 +11,7 @@ import { logger } from "../lib/logger.js";
 const tracker = getTrackerProvider();
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "../db/client.js";
-import { setTicketStatus } from "../lib/ticket-status.js";
+import { setTicketStatus, insertTicket } from "../lib/ticket-status.js";
 import { scanRuns, issues, tickets as ticketsTable } from "../db/schema.js";
 import { categorize } from "./categorize.js";
 
@@ -338,14 +338,14 @@ export async function triageFromReports(opts: {
           .where(eq(ticketsTable.id, existingTicket.id));
         logger.info(`triage`, `Merged ${issueIds.length} issue(s) into existing ticket ${existingTicket.jiraKey ?? existingTicket.id} (category: ${category}, total: ${mergedIds.length})`);
       } else if (issueIds.length > 0 || jiraKey) {
-        await db.insert(ticketsTable).values({
+        await insertTicket({
           jiraKey,
           epicKey,
           cycleId,
           category,
           issueIds,
           status: "open",
-        });
+        }, "triage");
         dbTicketsCreated++;
         logger.info(`triage`, `Created ticket for "${category}" — jiraKey: ${jiraKey}, issueIds: ${issueIds.length}`);
         if (issueIds.length === 0) {

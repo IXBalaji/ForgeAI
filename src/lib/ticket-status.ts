@@ -59,3 +59,36 @@ export async function setTicketsStatus(ids: string[], to: TicketStatus, actor: A
 function warnHistory(ticketId: string, err: unknown): void {
   logger.warn("ticket-status", `History for ticket ${ticketId} not recorded: ${redactSecrets((err as Error)?.message ?? String(err)).slice(0, 300)}`);
 }
+
+/**
+ * Inserts a new ticket row and records its creation (from null -> "open") in the
+ * status history. The insert itself is the business operation and may throw;
+ * the history write is best-effort and tolerates fakes that return no row.
+ */
+export async function insertTicket(values: typeof tickets.$inferInsert, actor: AgentName): Promise<void> {
+  const query: any = db.insert(tickets).values(values);
+  let ticketId: string | undefined;
+  if (query && typeof query.returning === "function") {
+    const rows = await query.returning({ id: tickets.id });
+    ticketId = rows?.[0]?.id;
+  } else {
+    await query;
+  }
+  if (ticketId) await recordTicketCreated(ticketId, values.cycleId ?? null, actor);
+}
+
+/** Best-effort initial history row for a newly created ticket (never throws). */
+export async function recordTicketCreated(ticketId: string, cycleId: string | null, actor: AgentName): Promise<void> {
+  try {
+    await db.insert(ticketStatusHistory).values({
+      ticketId,
+      cycleId,
+      fromStatus: null,
+      toStatus: "open",
+      actor,
+      note: "created",
+    });
+  } catch (err) {
+    warnHistory(ticketId, err);
+  }
+}

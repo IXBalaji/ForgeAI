@@ -1,7 +1,7 @@
 import { eq, and, inArray, isNull } from "drizzle-orm";
 import { traceable } from "langsmith/traceable";
 import { db } from "../db/client.js";
-import { setTicketStatus } from "../lib/ticket-status.js";
+import { setTicketStatus, insertTicket } from "../lib/ticket-status.js";
 import { issues, tickets } from "../db/schema.js";
 import { getTrackerProvider } from "../integrations/tracker/factory.js";
 import { LABEL_PREFIX, cycleLabel } from "../lib/config.js";
@@ -166,14 +166,14 @@ async function _runTriageAgent(scanRunId: string, epicKey: string | null, cycleI
         logger.warn(`triage`, `Failed to create Jira ticket for "${category}" — continuing locally:`, (err as Error).message);
       }
 
-      await db.insert(tickets).values({
+      await insertTicket({
         jiraKey,
         epicKey,
         cycleId,
         category,
         issueIds: newIssueIds,
         status: "open",
-      });
+      }, "triage");
       ticketsCreated += 1;
     }
 

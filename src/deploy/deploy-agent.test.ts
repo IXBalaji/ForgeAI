@@ -14,6 +14,7 @@ vi.mock("../db/schema.js", () => ({
   tickets: TICKETS_TABLE,
   deployments: DEPLOYMENTS_TABLE,
   reviewResults: REVIEW_RESULTS_TABLE,
+  ticketStatusHistory: { __name: "ticket_status_history" },
 }));
 
 interface FakeDbState {
@@ -48,8 +49,8 @@ function buildFakeDb(state: FakeDbState) {
         },
       }),
     }),
-    insert: () => ({
-      values: (values: any) => ({
+    insert: (table: any) => ({
+      values: (values: any) => table?.__name === "ticket_status_history" ? (state.inserted.push(values), Promise.resolve()) : ({
         returning: () => {
           const row = { id: `deployment-${state.inserted.length}`, ...values };
           state.inserted.push(row);
@@ -161,7 +162,7 @@ describe("deployBranch pre-merge checklist (direct-to-qa, no PR)", () => {
 
   it("reopens tickets and fails when the merge cannot be completed", async () => {
     const state: any = {
-      ticketRows: [{ id: "t1", jiraKey: "AB-1" }],
+      ticketRows: [{ id: "t1", jiraKey: "AB-1", status: "in_review", cycleId: "cycle-1" }],
       fixAttemptRows: [{ id: "fa1", ticketId: "t1" }],
       reviewRows: [{ verdict: "approved", blockingFindingsCount: 0, resolvedIssueIds: [], comments: "" }],
       updates: [],
@@ -176,5 +177,28 @@ describe("deployBranch pre-merge checklist (direct-to-qa, no PR)", () => {
     expect(result.status).toBe("failed");
     expect(trackerMock.transitionTicket).toHaveBeenCalledWith("AB-1", "To Do");
     expect(state.updates.some((u: any) => u.table === TICKETS_TABLE && u.values?.status === "open")).toBe(true);
+    // History: the merge-failure rollback is attributed to the deploy agent.
+    expect(state.inserted.filter((r: any) => r.toStatus)).toEqual([
+      expect.objectContaining({ ticketId: "t1", fromStatus: "in_review", toStatus: "open", actor: "deploy", note: "batch merge failed" }),
+    ]);
+  });
+
+  it("confirmTicketFixed marks the ticket done with a triage-attributed history row", async () => {
+    const state: any = {
+      ticketRows: [{ id: "t1", jiraKey: null, status: "in_review", cycleId: "cycle-1" }],
+      fixAttemptRows: [],
+      reviewRows: [],
+      updates: [],
+      inserted: [],
+    };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+
+    const { confirmTicketFixed } = await import("./deploy-agent.js");
+    await confirmTicketFixed("t1");
+
+    expect(state.updates.some((u: any) => u.table === TICKETS_TABLE && u.values?.status === "done")).toBe(true);
+    expect(state.inserted.filter((r: any) => r.toStatus)).toEqual([
+      expect.objectContaining({ ticketId: "t1", cycleId: "cycle-1", fromStatus: "in_review", toStatus: "done", actor: "triage" }),
+    ]);
   });
 });

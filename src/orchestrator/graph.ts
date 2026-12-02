@@ -572,7 +572,7 @@ function routeAfterPrepareBranch(state: typeof CycleState.State) {
   return "fixNext";
 }
 
-async function fixNextNode(state: typeof CycleState.State) {
+export async function fixNextNode(state: typeof CycleState.State) {
   const ticketId = state.openTicketIds[state.currentTicketIndex];
   const total = state.openTicketIds.length;
   const current = state.currentTicketIndex + 1;
@@ -768,7 +768,7 @@ async function removeWorktreeWithRetry(worktreeDir: string, branch: string | nul
 }
 
 // Worktree/DB cleanup only, no model call — not wrapped in runAgentTrace.
-async function cleanupNode(state: typeof CycleState.State) {
+export async function cleanupNode(state: typeof CycleState.State) {
   // Review-retry budget exhausted — this is the give-up path, not the
   // routine "no commits produced" early exit. Alert so a human can pick up
   // the still-pushed branch rather than losing the work.
