@@ -53,11 +53,25 @@ export interface LayoutLane {
   rows: number;
 }
 
+export interface LayoutBreak {
+  /** Position of the fixed-width break marker (% of the axis). */
+  leftPct: number;
+  widthPct: number;
+  gapMs: number;
+  /** Visible text, e.g. "idle 3h 12m". */
+  label: string;
+}
+
 export interface TimelineLayout {
   originMs: number;
+  /** Wall-clock span from first start to last end (idle gaps included). */
   totalMs: number;
   lanes: LayoutLane[];
   bars: LayoutBar[];
+  /** Collapsed idle gaps (fixed width, same x on every lane). */
+  breaks: LayoutBreak[];
+  /** Axis tick labels (elapsed wall-clock time) at positions that stay monotonic across breaks. */
+  ticks: Array<{ pct: number; label: string }>;
 }
 
 export interface LayoutOptions {
@@ -66,30 +80,99 @@ export interface LayoutOptions {
   now?: number | null;
 }
 
+/** Idle gaps longer than max(10 min, 20% of the span) are collapsed into a break marker. */
+export const MIN_IDLE_BREAK_MS = 10 * 60 * 1000;
+export const IDLE_BREAK_SPAN_FRACTION = 0.2;
+/** Width of a collapsed gap on the axis (% of the axis). */
+export const BREAK_PCT = 3;
+
+const validMs = (iso: string | null | undefined): number | null => {
+  if (!iso) return null;
+  const n = Date.parse(iso);
+  return Number.isFinite(n) ? n : null;
+};
+
 /** Last known timestamp of a step (ignoring open-endedness). */
-function knownEnd(s: StepRow): number {
-  return Date.parse(s.endedAt ?? s.startedAt);
+function knownEnd(s: StepRow, start: number): number {
+  return Math.max(validMs(s.endedAt) ?? start, start);
 }
 
-export function layoutSteps(steps: StepRow[], opts: LayoutOptions): TimelineLayout {
-  if (steps.length === 0) return { originMs: 0, totalMs: 0, lanes: [], bars: [] };
+interface Piece {
+  startMs: number;
+  endMs: number;
+  startPct: number;
+  endPct: number;
+}
 
-  const originMs = Math.min(...steps.map((s) => Date.parse(s.startedAt)));
-  const maxKnown = Math.max(...steps.map(knownEnd));
-  const liveEnd = opts.live && opts.now != null ? Math.max(opts.now, maxKnown) : maxKnown;
-  const endOf = (s: StepRow) => (s.endedAt === null && s.status === "running" ? liveEnd : knownEnd(s));
+export function layoutSteps(allSteps: StepRow[], opts: LayoutOptions): TimelineLayout {
+  // Steps with an unparsable start cannot be placed on the axis: skip them (never NaN).
+  const steps = allSteps.filter((s) => validMs(s.startedAt) !== null);
+  if (steps.length === 0) return { originMs: 0, totalMs: 0, lanes: [], bars: [], breaks: [], ticks: [] };
+
+  const startOf = (s: StepRow) => validMs(s.startedAt) as number;
+  const originMs = Math.min(...steps.map(startOf));
+  const maxKnown = Math.max(...steps.map((s) => knownEnd(s, startOf(s))));
+  const liveEnd = opts.live && opts.now != null && Number.isFinite(opts.now) ? Math.max(opts.now, maxKnown) : maxKnown;
+  const isOpen = (s: StepRow) => validMs(s.endedAt) === null && s.status === "running";
+  const endOf = (s: StepRow) => (isOpen(s) ? Math.max(liveEnd, startOf(s)) : knownEnd(s, startOf(s)));
   const axisEnd = Math.max(maxKnown, ...steps.map(endOf));
   const totalMs = axisEnd - originMs;
-  const span = totalMs > 0 ? totalMs : 1;
+
+  // Merge busy intervals across all steps, then find collapsible idle gaps.
+  const intervals = steps.map((s) => [startOf(s), endOf(s)] as [number, number]).sort((x, y) => x[0] - y[0]);
+  const merged: Array<[number, number]> = [];
+  for (const iv of intervals) {
+    const last = merged[merged.length - 1];
+    if (last && iv[0] <= last[1]) last[1] = Math.max(last[1], iv[1]);
+    else merged.push([iv[0], iv[1]]);
+  }
+  const threshold = Math.max(MIN_IDLE_BREAK_MS, IDLE_BREAK_SPAN_FRACTION * totalMs);
+  const gaps: Array<{ from: number; to: number }> = [];
+  for (let i = 1; i < merged.length; i++) {
+    if (merged[i][0] - merged[i - 1][1] > threshold) gaps.push({ from: merged[i - 1][1], to: merged[i][0] });
+  }
+
+  // Linear pieces between collapsed gaps.
+  const bounds: Array<[number, number]> = [];
+  let cursor = originMs;
+  for (const g of gaps) {
+    bounds.push([cursor, g.from]);
+    cursor = g.to;
+  }
+  bounds.push([cursor, axisEnd]);
+  const linearMs = Math.max(bounds.reduce((n, [a, b]) => n + (b - a), 0), 1);
+  const availPct = 100 - BREAK_PCT * gaps.length;
+  const pieces: Piece[] = [];
+  let doneMs = 0;
+  bounds.forEach(([a, b], k) => {
+    const startPct = (doneMs / linearMs) * availPct + BREAK_PCT * k;
+    doneMs += b - a;
+    pieces.push({ startMs: a, endMs: b, startPct, endPct: (doneMs / linearMs) * availPct + BREAK_PCT * k });
+  });
+  const pieceAt = (t: number) => pieces.find((p) => t >= p.startMs && t <= p.endMs) ?? pieces[pieces.length - 1];
+  const toPct = (t: number) => {
+    const p = pieceAt(t);
+    const len = p.endMs - p.startMs;
+    return len > 0 ? p.startPct + ((t - p.startMs) / len) * (p.endPct - p.startPct) : p.startPct;
+  };
+
+  const breaks: LayoutBreak[] = gaps.map((g, k) => ({
+    leftPct: pieces[k].endPct,
+    widthPct: BREAK_PCT,
+    gapMs: g.to - g.from,
+    label: `idle ${formatDuration(g.to - g.from)}`,
+  }));
 
   const sized = steps.map((s) => {
-    const startMs = Date.parse(s.startedAt);
+    const startMs = startOf(s);
     const endMs = Math.max(endOf(s), startMs);
-    let widthPct = Math.max(((endMs - startMs) / span) * 100, MIN_BAR_PCT);
-    widthPct = Math.min(widthPct, 100);
-    let leftPct = ((startMs - originMs) / span) * 100;
+    const piece = pieceAt(startMs);
+    const widthPct = Math.min(Math.max(toPct(endMs) - toPct(startMs), MIN_BAR_PCT), 100);
+    let leftPct = toPct(startMs);
+    // Keep the bar inside its piece so it never covers a break marker.
+    if (leftPct + widthPct > piece.endPct) leftPct = Math.max(piece.endPct - widthPct, piece.startPct);
     if (leftPct + widthPct > 100) leftPct = 100 - widthPct;
-    return { step: s, startMs, endMs, leftPct, widthPct, open: s.endedAt === null && s.status === "running" };
+    return { step: s, startMs, endMs, leftPct, widthPct, open: isOpen(s) };
   });
 
   const lanes: LayoutLane[] = [];
@@ -119,7 +202,19 @@ export function layoutSteps(steps: StepRow[], opts: LayoutOptions): TimelineLayo
     }
     lanes.push({ agent, rows: Math.max(1, rowEnds.length) });
   }
-  return { originMs, totalMs, lanes, bars };
+
+  const ticks =
+    gaps.length === 0
+      ? axisTicks(totalMs, 5)
+      : Array.from({ length: 6 }, (_, i) => {
+          const pct = (i / 5) * 100;
+          const p = pieces.find((x) => pct <= x.endPct + 1e-9) ?? pieces[pieces.length - 1];
+          const clamped = Math.min(Math.max(pct, p.startPct), p.endPct);
+          const span = p.endPct - p.startPct;
+          const ms = span > 0 ? p.startMs + ((clamped - p.startPct) / span) * (p.endMs - p.startMs) : p.startMs;
+          return { pct, label: formatDuration(ms - originMs) };
+        });
+  return { originMs, totalMs, lanes, bars, breaks, ticks };
 }
 
 export function axisTicks(totalMs: number, count = 5): Array<{ pct: number; label: string }> {

@@ -249,3 +249,111 @@ describe("resumableStepId", () => {
     }
   });
 });
+
+describe("layoutSteps - idle gap collapsing", () => {
+  const H = 3600;
+  it("collapses a 5 h gap into a fixed-width labelled break; both bursts keep usable width", () => {
+    const l = layoutSteps(
+      [
+        step("a", { startedAt: iso(0), endedAt: iso(600) }),
+        step("b", { startedAt: iso(600), endedAt: iso(1200) }),
+        step("c", { startedAt: iso(1200 + 5 * H), endedAt: iso(1800 + 5 * H) }),
+      ],
+      { live: false },
+    );
+    expect(l.breaks).toHaveLength(1);
+    expect(l.breaks[0].label).toBe("idle 5h 0m");
+    expect(l.breaks[0].widthPct).toBe(3);
+    const a = l.bars.find((b) => b.stepId === "a")!;
+    const b = l.bars.find((b) => b.stepId === "b")!;
+    const c = l.bars.find((b) => b.stepId === "c")!;
+    expect(a.widthPct).toBeGreaterThan(20);
+    expect(c.widthPct).toBeGreaterThan(20);
+    // monotonic: nothing overlaps the break marker, c starts after it
+    const br = l.breaks[0];
+    expect(b.leftPct + b.widthPct).toBeLessThanOrEqual(br.leftPct + 1e-9);
+    expect(c.leftPct).toBeGreaterThanOrEqual(br.leftPct + br.widthPct - 1e-9);
+    expect(c.leftPct + c.widthPct).toBeLessThanOrEqual(100.0001);
+    // ticks stay monotonic
+    const pcts = l.ticks.map((t) => t.pct);
+    expect([...pcts].sort((x, y) => x - y)).toEqual(pcts);
+  });
+
+  it("does not collapse short gaps (under max(10 min, 20% of span))", () => {
+    const l = layoutSteps(
+      [step("a", { startedAt: iso(0), endedAt: iso(100) }), step("b", { startedAt: iso(400), endedAt: iso(500) })],
+      { live: false },
+    );
+    expect(l.breaks).toEqual([]);
+    expect(l.bars.find((b) => b.stepId === "b")!.leftPct).toBeCloseTo(80);
+  });
+
+  it("does not collapse a gap under 20% of the span even when it exceeds 10 minutes", () => {
+    const l = layoutSteps(
+      [step("a", { startedAt: iso(0), endedAt: iso(1000) }), step("b", { startedAt: iso(1900), endedAt: iso(10 * H) })],
+      { live: false },
+    );
+    expect(l.breaks).toEqual([]);
+  });
+
+  it("keeps a running open-ended bar after a gap", () => {
+    const l = layoutSteps(
+      [step("a", { startedAt: iso(0), endedAt: iso(300) }), step("r", { status: "running", startedAt: iso(8 * H), endedAt: null })],
+      { live: true, now: T0 + (8 * H + 600) * 1000 },
+    );
+    expect(l.breaks).toHaveLength(1);
+    const r = l.bars.find((b) => b.stepId === "r")!;
+    expect(r.open).toBe(true);
+    expect(r.widthPct).toBeGreaterThan(20);
+    expect(r.leftPct + r.widthPct).toBeLessThanOrEqual(100.0001);
+  });
+
+  it("has no breaks and unchanged linear positions without gaps", () => {
+    const l = layoutSteps([step("a", { startedAt: iso(0), endedAt: iso(50) }), step("b", { startedAt: iso(50), endedAt: iso(100) })], { live: false });
+    expect(l.breaks).toEqual([]);
+    expect(l.ticks.map((t) => t.pct)).toEqual([0, 20, 40, 60, 80, 100]);
+    expect(l.bars.find((b) => b.stepId === "b")!.leftPct).toBeCloseTo(50);
+  });
+
+  it("is not fooled by overlapping steps that bridge a gap", () => {
+    const l = layoutSteps(
+      [step("a", { startedAt: iso(0), endedAt: iso(5 * H) }), step("b", { agent: "scan", startedAt: iso(60), endedAt: iso(120) })],
+      { live: false },
+    );
+    expect(l.breaks).toEqual([]);
+  });
+});
+
+describe("layoutSteps - malformed timestamps", () => {
+  it("skips steps with an invalid startedAt and never produces NaN", () => {
+    const l = layoutSteps(
+      [step("bad", { startedAt: "not-a-date" }), step("null", { startedAt: null as unknown as string }), step("ok", { startedAt: iso(0), endedAt: iso(10) })],
+      { live: false },
+    );
+    expect(l.bars.map((b) => b.stepId)).toEqual(["ok"]);
+    for (const b of l.bars) {
+      expect(Number.isFinite(b.leftPct)).toBe(true);
+      expect(Number.isFinite(b.widthPct)).toBe(true);
+    }
+  });
+
+  it("treats an invalid endedAt as open/zero-length and clamps end before start", () => {
+    const l = layoutSteps(
+      [
+        step("inv", { startedAt: iso(0), endedAt: "garbage", status: "failed" }),
+        step("rev", { agent: "scan", startedAt: iso(50), endedAt: iso(10) }),
+        step("end", { agent: "triage", startedAt: iso(0), endedAt: iso(100) }),
+      ],
+      { live: false },
+    );
+    expect(l.bars).toHaveLength(3);
+    for (const b of l.bars) {
+      expect(Number.isFinite(b.leftPct)).toBe(true);
+      expect(b.widthPct).toBeGreaterThanOrEqual(MIN_BAR_PCT);
+    }
+  });
+
+  it("returns an empty layout when every step is invalid", () => {
+    expect(layoutSteps([step("x", { startedAt: "nope" })], { live: false }).bars).toEqual([]);
+  });
+});

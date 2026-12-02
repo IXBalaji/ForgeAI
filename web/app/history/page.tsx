@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { sanitizeLogLine } from "@/lib/sanitize";
 import { listCycles } from "@/lib/history";
 import type { CycleSummary } from "@/lib/history-types";
 import { CycleList } from "@/components/history/cycle-list";
@@ -12,7 +13,7 @@ export default async function HistoryPage() {
   try {
     cycles = await listCycles(50);
   } catch (err) {
-    console.error("[history] listCycles failed:", err instanceof Error ? err.message : err);
+    console.error("[history] listCycles failed:", sanitizeLogLine(err instanceof Error ? err.message : String(err)));
     failed = true;
   }
   return (

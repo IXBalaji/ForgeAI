@@ -1,9 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { CycleHistory } from "@/lib/history-types";
 import { resumableStepId } from "@/lib/history-layout";
+import { createRequestGuard, shouldPoll } from "@/lib/history-polling";
 import { CycleHeader } from "./cycle-header";
 import { CycleSwimlane } from "./cycle-swimlane";
 import { StepDetail } from "./step-detail";
@@ -20,23 +21,38 @@ export function CycleHistoryView({ initial }: { initial: CycleHistory }) {
   const cycleId = data.cycle.id;
   const running = data.cycle.state === "running";
 
+  const guard = useRef(createRequestGuard());
+
   const refresh = useCallback(async () => {
+    const { seq, signal } = guard.current.begin();
     try {
-      const res = await fetch(`/api/history/${encodeURIComponent(cycleId)}`, { cache: "no-store" });
+      const res = await fetch(`/api/history/${encodeURIComponent(cycleId)}`, { cache: "no-store", signal });
       if (!res.ok) throw new Error(String(res.status));
-      setData((await res.json()) as CycleHistory);
+      const next = (await res.json()) as CycleHistory;
+      if (!guard.current.isCurrent(seq)) return; // stale or aborted
+      setData(next);
       setRefreshError(false);
+      setNow(Date.now());
     } catch {
+      if (!guard.current.isCurrent(seq)) return;
       setRefreshError(true);
+      setNow(Date.now());
+    } finally {
+      guard.current.finish(seq);
     }
-    setNow(Date.now());
   }, [cycleId]);
 
   useEffect(() => {
     setNow(Date.now());
     if (!running) return;
-    const id = setInterval(() => void refresh(), POLL_MS);
-    return () => clearInterval(id);
+    const g = guard.current;
+    const id = setInterval(() => {
+      if (shouldPoll("running", g.inFlight())) void refresh();
+    }, POLL_MS);
+    return () => {
+      clearInterval(id);
+      g.abort();
+    };
   }, [running, refresh]);
 
   const selected = data.steps.find((s) => s.id === selectedId) ?? null;

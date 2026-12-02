@@ -1,5 +1,5 @@
 import type { StepRow } from "@/lib/history-types";
-import { axisTicks, formatDuration, layoutSteps, stepLabel, truncate } from "@/lib/history-layout";
+import { formatDuration, layoutSteps, stepLabel, truncate } from "@/lib/history-layout";
 
 /** Status is never conveyed by colour alone: every status has a glyph, a text label and a border style. */
 export const STEP_STATUS_GLYPH: Record<string, string> = {
@@ -30,7 +30,7 @@ export function CycleSwimlane({ steps, live, now, selectedId, onSelect }: CycleS
   }
   const layout = layoutSteps(steps, { live, now });
   const byId = new Map(steps.map((s) => [s.id, s]));
-  const ticks = axisTicks(layout.totalMs, 5);
+  const ticks = layout.ticks;
   const minWidth = Math.max(BAR_PX_MIN_TOTAL, steps.length * BAR_PX_PER_STEP);
 
   return (
@@ -40,6 +40,11 @@ export function CycleSwimlane({ steps, live, now, selectedId, onSelect }: CycleS
           <div className="swimlane__axis" aria-hidden="true">
             <span className="swimlane__lane-label" />
             <div className="swimlane__track swimlane__track--axis">
+              {layout.breaks.map((br) => (
+                <span key={br.leftPct} className="swimlane__break-label" style={{ left: `${br.leftPct}%`, width: `${br.widthPct}%` }}>
+                  {br.label}
+                </span>
+              ))}
               {ticks.map((t) => (
                 <span key={t.pct} className="swimlane__tick" style={{ left: `${t.pct}%` }}>
                   {t.label}
@@ -51,6 +56,14 @@ export function CycleSwimlane({ steps, live, now, selectedId, onSelect }: CycleS
             <div className="swimlane__lane" key={lane.agent} role="group" aria-label={`${lane.agent} lane`}>
               <span className="swimlane__lane-label">{lane.agent}</span>
               <div className="swimlane__track" style={{ height: lane.rows * ROW_PX + 4 }}>
+                {layout.breaks.map((br) => (
+                  <span
+                    key={br.leftPct}
+                    className="swimlane__break"
+                    style={{ left: `${br.leftPct}%`, width: `${br.widthPct}%` }}
+                    aria-hidden="true"
+                  />
+                ))}
                 {layout.bars
                   .filter((b) => b.agent === lane.agent)
                   .map((bar) => {
@@ -84,6 +97,14 @@ export function CycleSwimlane({ steps, live, now, selectedId, onSelect }: CycleS
           ))}
         </div>
       </div>
+      {layout.breaks.length > 0 ? (
+        <p className="muted" role="note">
+          <small>
+            Long idle gaps are collapsed into a dashed break:{" "}
+            {layout.breaks.map((b) => b.label).join(", ")}. The axis labels show elapsed wall-clock time.
+          </small>
+        </p>
+      ) : null}
       <ul className="swimlane__legend" aria-label="Legend">
         <li><span className="step-bar step-bar--success step-bar--legend" aria-hidden="true">✓</span> success</li>
         <li><span className="step-bar step-bar--failed step-bar--legend" aria-hidden="true">✕</span> failed</li>

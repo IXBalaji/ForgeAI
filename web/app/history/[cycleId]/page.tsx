@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { sanitizeLogLine } from "@/lib/sanitize";
 import { notFound } from "next/navigation";
 import { getCycleHistory, isValidCycleId } from "@/lib/history";
 import type { CycleHistory } from "@/lib/history-types";
@@ -15,7 +16,7 @@ export default async function CycleHistoryPage({ params }: { params: Promise<{ c
   try {
     history = await getCycleHistory(cycleId);
   } catch (err) {
-    console.error("[history] getCycleHistory failed:", err instanceof Error ? err.message : err);
+    console.error("[history] getCycleHistory failed:", sanitizeLogLine(err instanceof Error ? err.message : String(err)));
     return (
       <main className="container">
         <p role="alert">Cycle history could not be loaded. Check that the database is reachable and migrated.</p>
