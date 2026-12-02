@@ -114,6 +114,8 @@ export interface StartResponse {
   cycleId: string;
   pid: number;
   startedAt: string;
+  /** Set when an incomplete previous cycle was continued (cycleId is that cycle) instead of starting a new one. */
+  continuedFromCycleId?: string;
 }
 
 export interface DiagnosticsBlockedResponse {
@@ -130,4 +132,11 @@ export interface ConflictResponse {
   error: "already_running" | "stalled";
   cycleId: string;
   startedAt: string;
+}
+
+/** The incomplete previous cycle failed permanently: fix the cause and retry with force, or start fresh. */
+export interface IncompleteCycleBlockedResponse {
+  error: "incomplete_cycle_blocked";
+  cycleId: string;
+  reason: string;
 }

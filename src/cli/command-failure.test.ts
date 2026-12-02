@@ -23,6 +23,16 @@ describe("handleCommandFailure (CLI orchestrate / resume exit path)", { timeout:
     log.mockRestore();
   });
 
+  it("an incomplete cycle blocked by a permanent failure exits non-zero with just the fix/--force/--fresh message", async () => {
+    const { handleCommandFailure } = await import("./command-failure.js");
+    const err = Object.assign(new Error("Cannot continue incomplete cycle c1: ... re-run with --force ... Or run with --fresh ..."), {
+      name: "IncompleteCycleBlockedError",
+    });
+    expect(handleCommandFailure(err)).toBe(1);
+    expect(logError).toHaveBeenCalledWith("cli", err.message);
+    expect(logError).not.toHaveBeenCalledWith("cli", "Command failed", err);
+  });
+
   it("any other failure exits 1 and logs the error", async () => {
     const { handleCommandFailure } = await import("./command-failure.js");
     const err = new Error("boom");

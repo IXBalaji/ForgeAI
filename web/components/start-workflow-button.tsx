@@ -64,9 +64,11 @@ export function StartWorkflowButton({
       if (response.status === 409) {
         const data = await response.json();
         onStartError(
-          data.error === "stalled"
-            ? "A previous run stalled (process died but DB row exists). Manual recovery required."
-            : "A workflow is already running."
+          data.error === "incomplete_cycle_blocked"
+            ? `Cannot continue the incomplete cycle: ${data.reason}`
+            : data.error === "stalled"
+              ? "A previous run stalled (process died but DB row exists). Manual recovery required."
+              : "A workflow is already running."
         );
         setIsDialogOpen(false);
         setIsStarting(false);

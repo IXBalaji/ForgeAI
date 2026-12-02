@@ -448,8 +448,16 @@ program
   .description("Run the autonomous LangGraph cycle: scan -> triage -> fix (one ticket at a time) -> review -> deploy -> next ticket -> release")
   .option("--cycle-id <id>", "reuse an existing iteration_cycles row instead of creating a new one")
   .option("--mode <mode>", "run depth: scan (report only), triage (scan + tickets, no fixing), full (complete pipeline)", "full")
+  .option("--fresh", "abandon an incomplete previous cycle (close its Epic as abandoned, leave its tickets) and start a new cycle instead of continuing it")
+  .option("--force", "continue an incomplete cycle even though its failure was classified permanent (use once the cause is fixed)")
   .action(async (opts) => {
-    await runOrchestratorCycle(opts.cycleId, opts.mode as CycleMode);
+    // A full run continues an incomplete previous cycle (same cycle, Epic and
+    // tickets) unless --fresh; a permanent failure blocks it (exit 1) until
+    // --force or --fresh.
+    await runOrchestratorCycle(opts.cycleId, opts.mode as CycleMode, {
+      startFresh: opts.fresh === true,
+      force: opts.force === true,
+    });
   });
 
 program

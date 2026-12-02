@@ -13,6 +13,11 @@ export function handleCommandFailure(err: unknown): number {
     console.log(formatCycleFailedSentinel("busy", err.message));
     return 1;
   }
+  // Matched by name: importing incomplete-cycle.ts here would pull in the DB client.
+  if (err instanceof Error && err.name === "IncompleteCycleBlockedError") {
+    logger.error("cli", err.message);
+    return 1;
+  }
   logger.error("cli", "Command failed", err);
   return 1;
 }

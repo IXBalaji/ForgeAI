@@ -41,6 +41,7 @@ vi.mock("drizzle-orm", () => ({
   inArray: (col: string, vals: unknown[]): Pred => (row) => vals.includes(row[col]),
   notInArray: (col: string, vals: unknown[]): Pred => (row) => !vals.includes(row[col]),
   and: (...preds: Array<Pred | undefined>): Pred => (row) => preds.every((p) => !p || p(row)),
+  desc: (col: string) => ({ desc: col }),
 }));
 const logInfo = vi.fn();
 const logWarn = vi.fn();
@@ -85,7 +86,13 @@ let failDbUpdate = false;
 const fakeDb = {
   select: () => ({
     from: (table: any) => ({
-      where: (pred?: Pred) => Promise.resolve((rows[table.__name] ?? []).filter((r) => (pred ? pred(r) : true))),
+      where: (pred?: Pred) => {
+        const result = (rows[table.__name] ?? []).filter((r) => (pred ? pred(r) : true));
+        // orderBy/limit (findIncompleteCycle): order is irrelevant to these tests.
+        return Object.assign(Promise.resolve(result), {
+          orderBy: () => ({ limit: (n: number) => Promise.resolve(result.slice(0, n)) }),
+        });
+      },
     }),
   }),
   update: (table: any) => ({

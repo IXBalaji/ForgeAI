@@ -912,14 +912,41 @@ export class ResumeRefusedError extends Error {
   }
 }
 
-export async function runOrchestratorCycle(existingCycleId?: string, mode: CycleMode = "full"): Promise<void> {
-  return _runOrchestratorCycle(existingCycleId, mode);
+export interface RunOrchestratorOptions {
+  /** Abandon an incomplete previous cycle and start a new one (instead of continuing it). */
+  startFresh?: boolean;
+  /** Continue an incomplete cycle despite a permanent error (the cause has been fixed). */
+  force?: boolean;
+  /** Test seam: supplies the compiled graph. */
+  compileGraph?: () => Promise<CompiledCycleGraph>;
 }
 
-async function _runOrchestratorCycle(existingCycleId?: string, mode: CycleMode = "full") {
-  // Single-run guard first: a blocked start must not create (or touch) a cycle row.
+export async function runOrchestratorCycle(
+  existingCycleId?: string,
+  mode: CycleMode = "full",
+  opts: RunOrchestratorOptions = {},
+): Promise<void> {
+  return _runOrchestratorCycle(existingCycleId, mode, opts);
+}
+
+async function _runOrchestratorCycle(existingCycleId: string | undefined, mode: CycleMode, opts: RunOrchestratorOptions) {
+  // Single-run guard first: a blocked start must not create (or touch) a cycle
+  // row — and two starters can never both inspect cycles and decide.
   const lock = await takeRunLock(existingCycleId ?? "(new cycle)");
   try {
+    // Incomplete cycles are continued, not duplicated. A caller-supplied row
+    // (web start route) means the caller already decided — unless it asked to
+    // start fresh, in which case the incomplete cycle is abandoned here.
+    if (mode === "full" && (!existingCycleId || opts.startFresh)) {
+      const { findIncompleteCycle, continueIncompleteCycle, abandonCycle } = await import("./incomplete-cycle.js");
+      const incomplete = await findIncompleteCycle({ excludeCycleId: existingCycleId });
+      if (incomplete && !opts.startFresh) {
+        await continueIncompleteCycle(incomplete, { force: opts.force, compileGraph: opts.compileGraph });
+        return;
+      }
+      if (incomplete) await abandonCycle(incomplete.id);
+    }
+
     // When a caller (e.g. the web app's start API route) has already inserted
     // the iteration_cycles row so it can hand back the run id synchronously,
     // reuse that row instead of creating a second one. That row's own "mode"
@@ -939,7 +966,10 @@ async function _runOrchestratorCycle(existingCycleId?: string, mode: CycleMode =
       throw new Error(`No iteration_cycles row found for id ${existingCycleId}`);
     }
 
-    await executeCycleRun(cycle.id, (cycle.mode as CycleMode | undefined) ?? mode, { runLockHeld: true });
+    await executeCycleRun(cycle.id, (cycle.mode as CycleMode | undefined) ?? mode, {
+      runLockHeld: true,
+      compileGraph: opts.compileGraph,
+    });
   } finally {
     await lock.release();
   }

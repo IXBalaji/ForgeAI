@@ -14,12 +14,38 @@ import { join, resolve } from "node:path";
 import { loadChildEnv } from "./child-env";
 import { registerActiveRun, clearActiveRun, getLogFilePath } from "./run-registry";
 
+type WorkflowMode = "scan" | "triage" | "full";
+
+export interface SpawnOrchestratorOptions {
+  /** Abandon an incomplete previous cycle before running this one (`orchestrate --fresh`). */
+  fresh?: boolean;
+  /** Continue this incomplete cycle instead (`resume <cycleId> [--force]`). */
+  resume?: { force?: boolean };
+}
+
+/**
+ * CLI arguments (after the cli path) for a run of `cycleId`:
+ * - default: `orchestrate --cycle-id <id> --mode <mode>` — reuses our
+ *   pre-inserted row (which already carries the requested mode; --mode is
+ *   passed too for CLI parity, but the DB row is the source of truth)
+ * - fresh: same plus `--fresh`
+ * - resume: `resume <id> [--force]` — continues an incomplete cycle
+ */
+export function orchestratorArgs(cycleId: string, mode: WorkflowMode, options: SpawnOrchestratorOptions = {}): string[] {
+  if (options.resume) return ["resume", cycleId, ...(options.resume.force ? ["--force"] : [])];
+  return ["orchestrate", "--cycle-id", cycleId, "--mode", mode, ...(options.fresh ? ["--fresh"] : [])];
+}
+
 /**
  * Spawn the orchestrator for a given cycle ID.
  *
  * Returns the PID of the spawned child process.
  */
-export async function spawnOrchestrator(cycleId: string, mode: "scan" | "triage" | "full" = "full"): Promise<number> {
+export async function spawnOrchestrator(
+  cycleId: string,
+  mode: WorkflowMode = "full",
+  options: SpawnOrchestratorOptions = {},
+): Promise<number> {
   const repoRoot =
     process.env.ORCHESTRATOR_REPO_ROOT || resolve(process.cwd(), "..");
   const cliPath = join(repoRoot, "src", "cli", "index.ts");
@@ -30,20 +56,14 @@ export async function spawnOrchestrator(cycleId: string, mode: "scan" | "triage"
 
   // Spawn the child process
   // - Use tsx to run TypeScript directly (same approach as npm run pipeline)
-  // - Pass --cycle-id so the orchestrator reuses our pre-inserted row (which
-  //   already carries the requested mode — --mode is passed too for CLI
-  //   parity, but the DB row is the source of truth once it exists)
+  // - Arguments: see orchestratorArgs
   // - detached: true + unref() lets it survive parent exit on Windows
   const child: ChildProcess = spawn(
     process.execPath,
     [
       join(repoRoot, "node_modules", "tsx", "dist", "cli.mjs"),
       cliPath,
-      "orchestrate",
-      "--cycle-id",
-      cycleId,
-      "--mode",
-      mode,
+      ...orchestratorArgs(cycleId, mode, options),
     ],
     {
       cwd: repoRoot,

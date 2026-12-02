@@ -8,6 +8,13 @@ import { executeCycleRun, takeRunLock, type CompiledCycleGraph, type CycleMode }
 type CycleRow = typeof iterationCycles.$inferSelect;
 type ResumableFields = Pick<CycleRow, "failedNode" | "errorCategory" | "errorMessage" | "endedAt"> & { id?: string };
 
+/**
+ * errorCategory of a cycle abandoned by "start fresh" (see incomplete-cycle.ts).
+ * Keeps failed_node/error_message for history while marking the cycle as not
+ * to be continued.
+ */
+export const ABANDONED_CATEGORY = "abandoned";
+
 export type ResumeVerdict = { ok: true } | { ok: false; reason: string };
 
 /**
@@ -16,6 +23,9 @@ export type ResumeVerdict = { ok: true } | { ok: false; reason: string };
  */
 export function canResume(cycle: ResumableFields, opts: { force?: boolean } = {}): ResumeVerdict {
   const label = cycle.id ? `Cycle ${cycle.id}` : "Cycle";
+  if (cycle.errorCategory === ABANDONED_CATEGORY) {
+    return { ok: false, reason: `${label} was abandoned (a fresh cycle was started instead) — there is nothing to resume.` };
+  }
   if (!cycle.failedNode) {
     if (cycle.endedAt) return { ok: false, reason: `${label} completed normally — there is nothing to resume.` };
     return { ok: false, reason: `${label} has no recorded failed step — there is nothing to resume.` };
@@ -34,6 +44,11 @@ export interface ResumeOptions {
   force?: boolean;
   /** Test seam: supplies the compiled graph. */
   compileGraph?: () => Promise<CompiledCycleGraph>;
+  /**
+   * The caller already holds the single-run lock (e.g. a new run continuing an
+   * incomplete cycle, which took the lock before inspecting cycles).
+   */
+  runLockHeld?: boolean;
 }
 
 /**
@@ -46,11 +61,11 @@ export interface ResumeOptions {
  * RunLockError and changes nothing.
  */
 export async function resumeCycle(cycleId: string, opts: ResumeOptions = {}): Promise<void> {
-  const lock = await takeRunLock(cycleId);
+  const lock = opts.runLockHeld ? null : await takeRunLock(cycleId);
   try {
     await resumeCycleLocked(cycleId, opts);
   } finally {
-    await lock.release();
+    await lock?.release();
   }
 }
 
