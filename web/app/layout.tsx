@@ -26,6 +26,9 @@ export default function RootLayout({
               <Link href="/" className="site-nav__link">
                 Dashboard
               </Link>
+              <Link href="/history" className="site-nav__link">
+                History
+              </Link>
               <Link href="/settings" className="site-nav__link">
                 Settings
               </Link>
