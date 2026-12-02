@@ -197,6 +197,67 @@ describe("JiraAdapter.closeEpic", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls[0][0]).toContain("/comment");
   });
+
+  const okRes = (status: number, body: unknown = {}) =>
+    ({ ok: true, status, json: async () => body }) as Response;
+  const errRes = (status: number) => ({ ok: false, status, text: async () => "err" }) as Response;
+  const doneTransitions = () => okRes(200, { transitions: [{ id: "41", name: "Done" }] });
+
+  it("retries a transient 503 on the transition without re-posting the comment", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { JiraAdapter } = await import("./jira.js");
+    const adapter = new JiraAdapter();
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(okRes(201)) // comment
+      .mockResolvedValueOnce(errRes(503)) // transitions GET fails
+      .mockResolvedValueOnce(doneTransitions())
+      .mockResolvedValueOnce(okRes(204));
+
+    await expect(adapter.closeEpic("EP-1", "x")).resolves.toBeUndefined();
+
+    const urls = fetchMock.mock.calls.map((c) => c[0] as string);
+    expect(urls.filter((u) => u.endsWith("/comment"))).toHaveLength(1);
+    expect(urls.filter((u) => u.endsWith("/transitions"))).toHaveLength(3); // GET(503), GET, POST
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("does not retry a 400 on the transition and propagates the error", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { JiraAdapter } = await import("./jira.js");
+    const { JiraApiError } = await import("./errors.js");
+    const adapter = new JiraAdapter();
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(okRes(201))
+      .mockResolvedValueOnce(errRes(400));
+
+    await expect(adapter.closeEpic("EP-1", "x")).rejects.toThrow(JiraApiError);
+    expect(fetchMock).toHaveBeenCalledTimes(2); // comment + one transition attempt
+  });
+
+  it("retries the comment on a transient 503", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { JiraAdapter } = await import("./jira.js");
+    const adapter = new JiraAdapter();
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(errRes(503))
+      .mockResolvedValueOnce(okRes(201))
+      .mockResolvedValueOnce(doneTransitions())
+      .mockResolvedValueOnce(okRes(204));
+
+    await expect(adapter.closeEpic("EP-1", "x")).resolves.toBeUndefined();
+    const urls = fetchMock.mock.calls.map((c) => c[0] as string);
+    expect(urls.filter((u) => u.endsWith("/comment"))).toHaveLength(2);
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
 });
 
 describe("cycleLabel", () => {

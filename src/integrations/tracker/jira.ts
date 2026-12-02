@@ -196,7 +196,10 @@ export class JiraAdapter implements TrackerProvider {
    * No-ops when unconfigured; errors after retries propagate to the caller.
    */
   async closeEpic(epicKey: string, summaryComment: string): Promise<void> {
-    if (!this.isConfigured()) return;
+    if (!this.isConfigured()) {
+      logger.warn("jira", "Jira not configured — skipping epic close.");
+      return;
+    }
     const retry = { retries: 3, delayMs: 1000, backoff: "exponential" as const };
     await withRetry(() => this.comment(epicKey, summaryComment), { ...retry, label: `jira comment ${epicKey}` });
     await withRetry(() => this.transitionTicket(epicKey, "Done"), { ...retry, label: `jira close ${epicKey}` });
