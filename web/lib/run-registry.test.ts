@@ -48,9 +48,11 @@ vi.mock("next/server", () => ({
 }));
 
 const RUN_LOCK_KEY = 7311001;
+// Advisory locks are per database: the web pool and the "other process" use the same one.
+const WEB_DB_URL = "postgres://fake/forge_web_test";
 
 async function holdLockElsewhere() {
-  const other = new fakePgModule.Client({});
+  const other = new fakePgModule.Client({ connectionString: WEB_DB_URL });
   await other.connect();
   await other.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
   return other;
@@ -65,7 +67,7 @@ const DEAD_PID = 2147483646;
 
 beforeEach(() => {
   resetFakePg();
-  state.pool = new fakePgModule.Pool({});
+  state.pool = new fakePgModule.Pool({ connectionString: WEB_DB_URL });
   state.openCycles = [];
   state.inserted = 0;
   spawnOrchestrator.mockClear();
@@ -104,6 +106,29 @@ describe("isRunLockHeld (web copy) — read-only probe", () => {
     const triesBefore = fakePgStats.tryLocks;
     expect(await Promise.all([isRunLockHeld(), isRunLockHeld()])).toEqual([true, true]);
     expect(fakePgStats.tryLocks).toBe(triesBefore);
+    await other.end();
+  });
+});
+
+describe("isRunLockHeld (web copy) — scoped to the current database", () => {
+  it("same key held in a DIFFERENT database → not held; start route is not blocked", async () => {
+    const otherDb = new fakePgModule.Client({ connectionString: "postgres://fake/some_other_db" });
+    await otherDb.connect();
+    await otherDb.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
+    const { isRunLockHeld, getActiveRun } = await import("./run-registry");
+
+    expect(await isRunLockHeld()).toBe(false);
+    expect(await getActiveRun()).toEqual({ active: false });
+    const { POST } = await import("../app/api/workflow/start/route");
+    const res = (await POST(new Request("http://localhost/api/workflow/start", { method: "POST" }))) as unknown as { status: number };
+    expect(res.status).toBe(202);
+    await otherDb.end();
+  });
+
+  it("same key held in the SAME database → held", async () => {
+    const other = await holdLockElsewhere(); // same database as the web pool
+    const { isRunLockHeld } = await import("./run-registry");
+    expect(await isRunLockHeld()).toBe(true);
     await other.end();
   });
 });

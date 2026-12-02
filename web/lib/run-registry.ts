@@ -83,7 +83,8 @@ export async function isRunLockHeld(): Promise<boolean> {
   if (!pool) throw new Error("DATABASE_URL is required in the root .env file");
   const { classid, objid } = advisoryLockIds(RUN_LOCK_KEY);
   const res = await pool.query(
-    "select 1 from pg_locks where locktype = 'advisory' and classid = $1 and objid = $2 and objsubid = 1 and granted",
+    // pg_locks is cluster-wide; advisory locks are per database, so filter to ours.
+    "select 1 from pg_locks where locktype = 'advisory' and database = (select oid from pg_database where datname = current_database()) and classid = $1 and objid = $2 and objsubid = 1 and granted",
     [classid, objid],
   );
   return res.rows.length > 0;

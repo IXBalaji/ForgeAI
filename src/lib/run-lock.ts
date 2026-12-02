@@ -42,7 +42,8 @@ export function advisoryLockIds(key: number | bigint): { classid: number; objid:
 
 /** Read-only probe query: never takes the lock. */
 export const RUN_LOCK_PROBE_SQL =
-  "select 1 from pg_locks where locktype = 'advisory' and classid = $1 and objid = $2 and objsubid = 1 and granted";
+  // pg_locks is cluster-wide; advisory locks are per database, so filter to ours.
+  "select 1 from pg_locks where locktype = 'advisory' and database = (select oid from pg_database where datname = current_database()) and classid = $1 and objid = $2 and objsubid = 1 and granted";
 
 /** Try-lock attempts in acquireRunLock (belt-and-braces against a lock held only briefly). */
 export const RUN_LOCK_ATTEMPTS = 3;

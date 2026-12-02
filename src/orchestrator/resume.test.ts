@@ -244,8 +244,10 @@ describe("resumeCycle", () => {
     errorCategory: "transient",
     errorMessage: "overloaded",
     errorRequestId: "req_1",
-    failedAt: new Date(),
-    endedAt: new Date(),
+    // A previous run's failure: strictly before this run starts (a same-millisecond
+    // failedAt would count as recorded "during this run" — flaky).
+    failedAt: new Date(Date.now() - 60_000),
+    endedAt: new Date(Date.now() - 60_000),
   });
 
   it("resumeCycle invokes graph with null input and same thread_id", async () => {
@@ -485,7 +487,7 @@ describe("single-run advisory lock", () => {
   async function holdLockElsewhere() {
     const { fakePgModule } = await import("../test-support/fake-pg.js");
     const { RUN_LOCK_KEY } = await import("../lib/run-lock.js");
-    const other = new fakePgModule.Client({});
+    const other = new fakePgModule.Client({ connectionString: process.env.DATABASE_URL });
     await other.connect();
     await other.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
     return other;

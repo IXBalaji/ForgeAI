@@ -6,7 +6,9 @@ import { fakePgModule, fakePgStats, isKeyLocked, resetFakePg } from "../test-sup
 vi.mock("pg", async () => (await import("../test-support/fake-pg.js")).fakePgModule);
 vi.mock("./logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }));
 
-process.env.DATABASE_URL ??= "postgres://fake/fake";
+// pg is faked; the database name matters because advisory locks are per database.
+process.env.DATABASE_URL = "postgres://fake/forge_test";
+const sameDb = () => new fakePgModule.Client({ connectionString: process.env.DATABASE_URL });
 
 beforeEach(() => {
   resetFakePg();
@@ -42,7 +44,7 @@ describe("acquireRunLock", () => {
   it("lock freed when the holding client connection ends", async () => {
     const { acquireRunLock, RUN_LOCK_KEY } = await import("./run-lock.js");
     // Simulate another process holding the lock on its own connection, then dying.
-    const other = new fakePgModule.Client({});
+    const other = sameDb();
     await other.connect();
     await other.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
     expect(await acquireRunLock("c1")).toBeNull();
@@ -108,7 +110,7 @@ describe("fix round 1: read-only probe + retry", () => {
 
   it("probe reports true while held (also by another connection)", async () => {
     const { isRunLockHeld, RUN_LOCK_KEY } = await import("./run-lock.js");
-    const other = new fakePgModule.Client({});
+    const other = sameDb();
     await other.connect();
     await other.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
     expect(await Promise.all([isRunLockHeld(), isRunLockHeld()])).toEqual([true, true]);
@@ -118,7 +120,7 @@ describe("fix round 1: read-only probe + retry", () => {
 
   it("acquire succeeds when the lock is held only briefly (released after ~100 ms)", async () => {
     const { acquireRunLock, RUN_LOCK_KEY } = await import("./run-lock.js");
-    const other = new fakePgModule.Client({});
+    const other = sameDb();
     await other.connect();
     await other.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
     setTimeout(() => void other.end(), 100);
@@ -131,13 +133,44 @@ describe("fix round 1: read-only probe + retry", () => {
 
   it("gives up after 3 attempts when the lock stays held", async () => {
     const { acquireRunLock, RUN_LOCK_KEY } = await import("./run-lock.js");
-    const other = new fakePgModule.Client({});
+    const other = sameDb();
     await other.connect();
     await other.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
     const tries = fakePgStats.tryLocks;
     expect(await acquireRunLock("c1")).toBeNull();
     expect(fakePgStats.tryLocks - tries).toBe(3);
     await other.end();
+  });
+});
+
+describe("fix round 2: probe is scoped to the current database", () => {
+  it("same key held in a DIFFERENT database → probe reports not held, and acquire still succeeds", async () => {
+    const { isRunLockHeld, acquireRunLock, RUN_LOCK_KEY } = await import("./run-lock.js");
+    const otherDb = new fakePgModule.Client({ connectionString: "postgres://fake/some_other_db" });
+    await otherDb.connect();
+    await otherDb.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
+    expect(isKeyLocked(RUN_LOCK_KEY, "some_other_db")).toBe(true);
+
+    expect(await isRunLockHeld()).toBe(false);
+    const lock = await acquireRunLock("c1");
+    expect(lock).not.toBeNull();
+    await lock!.release();
+    await otherDb.end();
+  });
+
+  it("same key held in the SAME database → probe reports held", async () => {
+    const { isRunLockHeld, RUN_LOCK_KEY } = await import("./run-lock.js");
+    const other = sameDb();
+    await other.connect();
+    await other.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
+    expect(isKeyLocked(RUN_LOCK_KEY, "forge_test")).toBe(true);
+    expect(await isRunLockHeld()).toBe(true);
+    await other.end();
+  });
+
+  it("the probe SQL filters on the current database", async () => {
+    const { RUN_LOCK_PROBE_SQL } = await import("./run-lock.js");
+    expect(RUN_LOCK_PROBE_SQL).toContain("database = (select oid from pg_database where datname = current_database())");
   });
 });
 
