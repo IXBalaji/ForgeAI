@@ -67,7 +67,7 @@ export async function sendEmail(subject: string, text: string, html?: string, at
           html: html ?? text.replace(/\n/g, "<br>"),
           attachments,
         }),
-      { retries: 3, delayMs: 2000, backoff: "exponential", label: `email "${subject}"` },
+      { retries: 3, delayMs: 2000, backoff: "exponential", label: `email "${subject}"`, isRetryable: () => true },
     );
     logger.info(`email`, `Report sent successfully — messageId: ${info.messageId}`);
     return true;

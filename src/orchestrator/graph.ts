@@ -603,7 +603,7 @@ async function pushBranchWithRetry(worktreeDir: string, branch: string, label: s
         releaseLock();
       }
     },
-    { retries: PUSH_MAX_RETRIES, delayMs: PUSH_RETRY_DELAY_MS, label },
+    { retries: PUSH_MAX_RETRIES, delayMs: PUSH_RETRY_DELAY_MS, label, isRetryable: () => true },
   );
 }
 
