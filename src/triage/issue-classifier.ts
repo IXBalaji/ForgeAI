@@ -64,7 +64,7 @@ export async function classifyIssues(issues: AggregatedIssue[]): Promise<Classif
 
   let results: Array<{ issueType: IssueType; reason: string; priority: string; labels: string[] }> | undefined;
 
-  // The classification rules are static across every call — mark them as an
+  // The classification rules are static across every call - mark them as an
   // ephemeral cache breakpoint so repeated triage runs don't re-bill this
   // stable prefix. Only the per-batch issue content varies.
   const staticInstructions = `${CLASSIFICATION_PROMPT}
