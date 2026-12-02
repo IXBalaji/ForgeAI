@@ -22,6 +22,8 @@ vi.mock("@langchain/langgraph-checkpoint-postgres", () => ({
   PostgresSaver: { fromConnString: () => ({ setup: vi.fn() }) },
 }));
 vi.mock("../db/client.js", () => ({ db: {} }));
+vi.mock("pg", async () => (await import("../test-support/fake-pg.js")).fakePgModule);
+process.env.DATABASE_URL ??= "postgres://fake/fake";
 
 const CYCLES_TABLE = { __name: "iteration_cycles", id: "id", epicKey: "epicKey", endedAt: "endedAt" };
 vi.mock("../db/schema.js", () => ({
@@ -117,6 +119,7 @@ function fakeCompiled(snapshot: { values: Record<string, unknown>; next: string[
 beforeEach(async () => {
   vi.clearAllMocks();
   failDbUpdate = false;
+  (await import("../test-support/fake-pg.js")).resetFakePg();
   const client = await import("../db/client.js");
   Object.assign(client.db, fakeDb);
   rows = { iteration_cycles: [cycleRow()] };
@@ -475,5 +478,101 @@ describe("executeCycleRun (normal run)", () => {
 
     await expect(executeCycleRun("c1", "full", { compileGraph: async () => compiled })).rejects.toThrow("429");
     expect(rows.iteration_cycles[0]).toMatchObject({ failedNode: "triage", errorCategory: "rate_limited" });
+  });
+});
+
+describe("single-run advisory lock", () => {
+  async function holdLockElsewhere() {
+    const { fakePgModule } = await import("../test-support/fake-pg.js");
+    const { RUN_LOCK_KEY } = await import("../lib/run-lock.js");
+    const other = new fakePgModule.Client({});
+    await other.connect();
+    await other.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
+    return other;
+  }
+
+  it("_runOrchestratorCycle throws RunLockError when the lock is held and creates no iteration_cycles row", async () => {
+    rows.iteration_cycles = [];
+    const insert = vi.fn();
+    Object.assign((await import("../db/client.js")).db, { insert });
+    const other = await holdLockElsewhere();
+    const { runOrchestratorCycle } = await import("./graph.js");
+    const { RunLockError } = await import("../lib/run-lock.js");
+
+    const err = await runOrchestratorCycle(undefined, "full").catch((e) => e);
+    expect(err).toBeInstanceOf(RunLockError);
+    expect(err.message).toBe("Another cycle is running — only one cycle can run at a time.");
+    expect(insert).not.toHaveBeenCalled();
+    expect(rows.iteration_cycles).toHaveLength(0);
+    expect(closeCycleEpic).not.toHaveBeenCalled();
+    await other.end();
+  });
+
+  it("orchestrate --cycle-id blocked: no failure recorded on that row, endedAt untouched, epic untouched", async () => {
+    const other = await holdLockElsewhere();
+    const { runOrchestratorCycle } = await import("./graph.js");
+    const { RunLockError } = await import("../lib/run-lock.js");
+
+    await expect(runOrchestratorCycle("c1", "full")).rejects.toBeInstanceOf(RunLockError);
+    expect(rows.iteration_cycles[0]).toMatchObject({ ...FAILURE_COLUMNS, endedAt: null, epicClosedAt: null });
+    expect(rows.iteration_cycles[0].lockAcquiredAt).toBeUndefined();
+    expect(closeCycleEpic).not.toHaveBeenCalled();
+    await other.end();
+  });
+
+  it("resumeCycle throws RunLockError when held — failure record kept, epic not reopened, graph not run", async () => {
+    const failedAt = new Date("2026-12-01");
+    rows.iteration_cycles = [cycleRow({ failedNode: "reviewBranch", errorCategory: "transient", errorMessage: "overloaded", failedAt, endedAt: failedAt, epicClosedAt: failedAt })];
+    const compiled = fakeCompiled({ values: { cycleId: "c1" }, next: ["reviewBranch"] });
+    const other = await holdLockElsewhere();
+    const { resumeCycle } = await import("./resume.js");
+    const { RunLockError } = await import("../lib/run-lock.js");
+
+    await expect(resumeCycle("c1", { compileGraph: async () => compiled })).rejects.toBeInstanceOf(RunLockError);
+    expect(rows.iteration_cycles[0]).toMatchObject({ failedNode: "reviewBranch", errorCategory: "transient", errorMessage: "overloaded", failedAt, endedAt: failedAt, epicClosedAt: failedAt });
+    expect(transitionTicket).not.toHaveBeenCalled();
+    expect(closeCycleEpic).not.toHaveBeenCalled();
+    expect(compiled.invoke).not.toHaveBeenCalled();
+    await other.end();
+  });
+
+  it("a new cycle takes the lock before inserting its row, stamps lockAcquiredAt, and releases it at the end", async () => {
+    rows.iteration_cycles = [];
+    const { isKeyLocked } = await import("../test-support/fake-pg.js");
+    const { RUN_LOCK_KEY } = await import("../lib/run-lock.js");
+    let lockedAtInsert: boolean | undefined;
+    const insert = () => ({
+      values: (v: any) => ({
+        returning: async () => {
+          lockedAtInsert = isKeyLocked(RUN_LOCK_KEY);
+          const row = cycleRow({ id: "new1", ...v });
+          rows.iteration_cycles.push(row);
+          return [row];
+        },
+      }),
+    });
+    Object.assign((await import("../db/client.js")).db, { insert });
+    const { runOrchestratorCycle } = await import("./graph.js");
+
+    await runOrchestratorCycle(undefined, "full");
+
+    expect(lockedAtInsert).toBe(true);
+    expect(rows.iteration_cycles[0].lockAcquiredAt).toBeInstanceOf(Date);
+    expect(isKeyLocked(RUN_LOCK_KEY)).toBe(false);
+  });
+
+  it("releases the lock when the run fails", async () => {
+    const { isKeyLocked } = await import("../test-support/fake-pg.js");
+    const { RUN_LOCK_KEY } = await import("../lib/run-lock.js");
+    const compiled = fakeCompiled({ values: {}, next: [] });
+    compiled.invoke.mockImplementation(async () => {
+      expect(isKeyLocked(RUN_LOCK_KEY)).toBe(true);
+      throw new Error("boom");
+    });
+    const { executeCycleRun } = await import("./graph.js");
+
+    await expect(executeCycleRun("c1", "full", { compileGraph: async () => compiled })).rejects.toThrow("boom");
+    expect(isKeyLocked(RUN_LOCK_KEY)).toBe(false);
+    expect(rows.iteration_cycles[0].lockAcquiredAt).toBeInstanceOf(Date);
   });
 });

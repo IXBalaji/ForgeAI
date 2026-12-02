@@ -4,7 +4,8 @@
  * Start a new orchestrator run.
  *
  * Guards:
- * - Check for an existing active run (DB + lock file)
+ * - Check for an existing active run: the orchestrator's Postgres advisory
+ *   lock (single-run guard), plus the .run/active.lock spawn-window file
  * - Pre-insert the iteration_cycles row
  * - Spawn the orchestrator as a detached child process
  *
@@ -65,7 +66,8 @@ export async function POST(request: Request) {
   }
 
   const database = requireDb();
-  // Check for an existing active run (lock file)
+  // Check for an existing active run: advisory lock held (any run, web or
+  // CLI) or a just-spawned child that has not taken the lock yet → 409.
   const activeRun = await getActiveRun();
 
   if (activeRun.active === true) {

@@ -1,0 +1,31 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const logError = vi.fn();
+vi.mock("../lib/logger.js", () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: (...a: unknown[]) => logError(...a) } }));
+vi.mock("pg", async () => (await import("../test-support/fake-pg.js")).fakePgModule);
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
+
+describe("handleCommandFailure (CLI orchestrate / resume exit path)", () => {
+  it("a blocked run exits non-zero with the busy message and a busy sentinel", async () => {
+    const { handleCommandFailure } = await import("./command-failure.js");
+    const { RunLockError } = await import("../lib/run-lock.js");
+    const log = vi.spyOn(console, "log").mockImplementation(() => {});
+
+    const code = handleCommandFailure(new RunLockError());
+
+    expect(code).not.toBe(0);
+    expect(logError).toHaveBeenCalledWith("cli", "Another cycle is running — only one cycle can run at a time.");
+    expect(log).toHaveBeenCalledWith("CYCLE_FAILED: busy | Another cycle is running — only one cycle can run at a time.");
+    log.mockRestore();
+  });
+
+  it("any other failure exits 1 and logs the error", async () => {
+    const { handleCommandFailure } = await import("./command-failure.js");
+    const err = new Error("boom");
+    expect(handleCommandFailure(err)).toBe(1);
+    expect(logError).toHaveBeenCalledWith("cli", "Command failed", err);
+  });
+});

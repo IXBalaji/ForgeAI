@@ -3,6 +3,7 @@ import { JiraAuthError } from "../integrations/tracker/errors.js";
 import { GitHubAuthError } from "../integrations/vcs/errors.js";
 import { GitNotCleanError, GitNotSyncedError } from "../lib/repo-config.js";
 import { ReleaseError } from "../release/release-agent.js";
+import { RunLockError } from "../lib/run-lock.js";
 
 export interface CycleFailure {
   category: string;
@@ -11,6 +12,8 @@ export interface CycleFailure {
 
 export function categorizeCycleFailure(err: unknown): CycleFailure {
   const reason = err instanceof Error ? err.message : String(err);
+  // A blocked run (another cycle holds the run lock) — never recorded on a cycle row.
+  if (err instanceof RunLockError) return { category: "busy", reason };
   if (err instanceof ConfigError) return { category: "config", reason };
   if (err instanceof JiraAuthError) return { category: "jira-auth", reason };
   if (err instanceof GitHubAuthError) return { category: "github-auth", reason };

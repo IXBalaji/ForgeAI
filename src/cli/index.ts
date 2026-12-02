@@ -57,6 +57,7 @@ const { iterationCycles } = await import("../db/schema.js");
 const { eq, and, isNull } = await import("drizzle-orm");
 const { criticalGate } = await import("../diagnostics/gate.js");
 const { formatCycleFailedSentinel } = await import("../orchestrator/failure-category.js");
+const { handleCommandFailure } = await import("./command-failure.js");
 
 const tracker = getTrackerProvider();
 const vcs = getVcsProvider();
@@ -471,6 +472,7 @@ program
   });
 
 program.parseAsync(process.argv).catch((err) => {
-  logger.error("cli", "Command failed", err);
-  process.exitCode = 1;
+  // A RunLockError (another cycle holds the single-run lock) exits non-zero
+  // with just the busy message.
+  process.exitCode = handleCommandFailure(err);
 });

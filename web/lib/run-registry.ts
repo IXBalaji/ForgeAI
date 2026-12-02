@@ -1,24 +1,38 @@
 /**
- * In-memory + on-disk registry tracking active runs, PIDs, and lock files.
+ * Registry of the active orchestrator run.
  *
- * The lock file closes the race window between spawning and the first DB write,
- * and lets liveness be checked by PID.
+ * Liveness comes from the orchestrator's Postgres advisory lock (see
+ * src/lib/run-lock.ts): Postgres drops it when the holding process dies, so a
+ * held lock means a run is alive — whether it was started here or from the
+ * CLI. The `.run/active.lock` file only guards the short window between
+ * spawning a child and the child taking the lock, and carries the
+ * cycleId/startedAt shown to the UI.
  */
 
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
+import { isNull, sql } from "drizzle-orm";
+import { db, getPgPool } from "./db";
+import { iterationCycles } from "./schema";
 
 const RUN_DIR = join(process.cwd(), ".run");
 const LOCK_FILE = join(RUN_DIR, "active.lock");
+
+/**
+ * Advisory-lock key of the single-run guard (a Postgres bigint).
+ * KEEP IN SYNC with RUN_LOCK_KEY in src/lib/run-lock.ts (the orchestrator's
+ * copy) — src/lib/run-lock.test.ts asserts the two values are equal.
+ */
+export const RUN_LOCK_KEY = 7311001;
+
+/** cycleId reported when the lock is held but no cycle can be identified. */
+export const UNKNOWN_CYCLE_ID = "unknown";
 
 export interface ActiveRunRecord {
   cycleId: string;
   pid: number;
   startedAt: string;
 }
-
-// In-memory cache — survives within a single Next.js process, reset on restart
-const activeRunCache = new Map<string, ActiveRunRecord>();
 
 /**
  * Ensure the .run directory exists.
@@ -49,18 +63,85 @@ function isProcessAlive(pid: number): boolean {
 }
 
 /**
- * Register a new active run — write the lock file and cache in memory.
+ * Probe the orchestrator's single-run lock: try-lock then immediately unlock
+ * on a pooled connection. True when another session holds it. If the unlock
+ * fails the connection is destroyed (so the pooled session cannot keep the
+ * lock). Copy of isRunLockHeld in src/lib/run-lock.ts (web has its own pool).
+ */
+export async function isRunLockHeld(): Promise<boolean> {
+  const pool = getPgPool();
+  if (!pool) throw new Error("DATABASE_URL is required in the root .env file");
+  const client = await pool.connect();
+  let destroy = false;
+  try {
+    const res = await client.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
+    if (res.rows[0]?.locked !== true) return true;
+    await client.query("select pg_advisory_unlock($1) as unlocked", [RUN_LOCK_KEY]);
+    return false;
+  } catch (err) {
+    destroy = true;
+    throw err;
+  } finally {
+    client.release(destroy);
+  }
+}
+
+/** isRunLockHeld, or null when it cannot be determined (no DB / DB error). */
+async function probeRunLock(): Promise<boolean | null> {
+  try {
+    return await isRunLockHeld();
+  } catch (err) {
+    console.warn("[run-registry] Could not probe the run lock; falling back to the lock file/PID:", err instanceof Error ? err.message : err);
+    return null;
+  }
+}
+
+/**
+ * Best-effort identity of a run that holds the lock without a lock file
+ * (e.g. started from the CLI): the open cycle that most recently took the
+ * lock (then the newest open cycle); a placeholder when none is found.
+ */
+async function lockHolderRecord(): Promise<ActiveRunRecord> {
+  try {
+    if (db) {
+      const [row] = await db
+        .select({ id: iterationCycles.id, startedAt: iterationCycles.startedAt })
+        .from(iterationCycles)
+        .where(isNull(iterationCycles.endedAt))
+        .orderBy(sql`${iterationCycles.lockAcquiredAt} desc nulls last`, sql`${iterationCycles.startedAt} desc`)
+        .limit(1);
+      if (row) return { cycleId: row.id, pid: 0, startedAt: new Date(row.startedAt).toISOString() };
+    }
+  } catch (err) {
+    console.warn("[run-registry] Could not look up the running cycle:", err instanceof Error ? err.message : err);
+  }
+  return { cycleId: UNKNOWN_CYCLE_ID, pid: 0, startedAt: new Date().toISOString() };
+}
+
+async function readLockFile(): Promise<ActiveRunRecord | null> {
+  try {
+    const contents = await fs.readFile(LOCK_FILE, "utf-8");
+    return JSON.parse(contents) as ActiveRunRecord;
+  } catch (err: unknown) {
+    if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Register a new active run — write the lock file.
  */
 export async function registerActiveRun(record: ActiveRunRecord): Promise<void> {
   await ensureRunDir();
   await fs.writeFile(LOCK_FILE, JSON.stringify(record, null, 2), "utf-8");
-  activeRunCache.set(record.cycleId, record);
 }
 
 /**
- * Clear the active run — remove the lock file and clear the cache.
+ * Clear the active run — remove the lock file.
  */
-export async function clearActiveRun(cycleId: string): Promise<void> {
+export async function clearActiveRun(_cycleId: string): Promise<void> {
   await ensureRunDir();
   try {
     await fs.unlink(LOCK_FILE);
@@ -70,15 +151,21 @@ export async function clearActiveRun(cycleId: string): Promise<void> {
       throw err;
     }
   }
-  activeRunCache.delete(cycleId);
 }
 
 /**
- * Get the active run record, if any.
+ * Get the active run, if any.
  *
- * Returns { active: false } if no run is active.
- * Returns { active: true, ...record } if a run is active and the process is alive.
- * Returns { active: "stalled", ...record } if a lock file exists but the process is dead.
+ * - `{ active: true, ...record }` when the advisory lock is held (record from
+ *   the lock file, else the running cycle from the DB, else UNKNOWN_CYCLE_ID
+ *   with pid 0), or when the lock is free but the lock file's PID is alive
+ *   (spawn window — the child has not taken the lock yet).
+ * - `{ active: "stalled", ...record }` only when a lock file exists, the lock
+ *   is free and its PID is dead.
+ * - `{ active: false }` otherwise.
+ *
+ * If the lock cannot be probed (no DB / DB error) it falls back to the lock
+ * file + PID check.
  */
 export async function getActiveRun(): Promise<
   | { active: false }
@@ -86,36 +173,14 @@ export async function getActiveRun(): Promise<
   | ({ active: "stalled" } & ActiveRunRecord)
 > {
   await ensureRunDir();
+  const [record, lockHeld] = await Promise.all([readLockFile(), probeRunLock()]);
 
-  // Check in-memory cache first
-  if (activeRunCache.size > 0) {
-    const [record] = [...activeRunCache.values()];
-    if (isProcessAlive(record.pid)) {
-      return { active: true, ...record };
-    } else {
-      // Process died — clear cache and fall through to disk check
-      activeRunCache.clear();
-    }
+  if (lockHeld === true) {
+    return { active: true, ...(record ?? (await lockHolderRecord())) };
   }
-
-  // Check lock file on disk
-  try {
-    const contents = await fs.readFile(LOCK_FILE, "utf-8");
-    const record = JSON.parse(contents) as ActiveRunRecord;
-
-    if (isProcessAlive(record.pid)) {
-      activeRunCache.set(record.cycleId, record);
-      return { active: true, ...record };
-    } else {
-      // Stalled — lock file exists but process is dead
-      return { active: "stalled", ...record };
-    }
-  } catch (err: unknown) {
-    if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") {
-      return { active: false };
-    }
-    throw err;
-  }
+  if (!record) return { active: false };
+  if (isProcessAlive(record.pid)) return { active: true, ...record };
+  return { active: "stalled", ...record };
 }
 
 /**

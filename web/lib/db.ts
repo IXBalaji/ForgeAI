@@ -19,6 +19,11 @@ const pool = connectionString
 
 export const db = (pool ? drizzle(pool) : null) as ReturnType<typeof drizzle> | null;
 
+/** The raw pg pool (null without DATABASE_URL) — for advisory-lock probes (run-registry). */
+export function getPgPool(): pg.Pool | null {
+  return pool;
+}
+
 export function requireDb() {
   if (!db) {
     throw new Error("DATABASE_URL is required in the root .env file");

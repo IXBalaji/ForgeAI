@@ -53,6 +53,7 @@ import { closeCycleEpic } from "./close-epic.js";
 import { withNodeFailureRecording, recordCycleFailure } from "./node-failure.js";
 import { redactSecrets } from "../observability/sanitize.js";
 import { categorizeCycleFailure, formatCycleFailedSentinel } from "./failure-category.js";
+import { acquireRunLock, RunLockError, type RunLock } from "../lib/run-lock.js";
 import { LABEL_PREFIX, LABEL_PREFIX_SLUG } from "../lib/config.js";
 import { logAudit } from "../lib/audit-log.js";
 import { notifyUnrecoverableError } from "../lib/notify.js";
@@ -916,26 +917,56 @@ export async function runOrchestratorCycle(existingCycleId?: string, mode: Cycle
 }
 
 async function _runOrchestratorCycle(existingCycleId?: string, mode: CycleMode = "full") {
-  // When a caller (e.g. the web app's start API route) has already inserted
-  // the iteration_cycles row so it can hand back the run id synchronously,
-  // reuse that row instead of creating a second one. That row's own "mode"
-  // column (set at insert time) is the source of truth for what was
-  // actually requested — the "mode" argument here only matters when this
-  // call creates its own fresh row (standalone CLI usage).
-  const cycle = existingCycleId
-    ? (await db.select().from(iterationCycles).where(eq(iterationCycles.id, existingCycleId)))[0]
-    : (
-        await db
-          .insert(iterationCycles)
-          .values({ cycleNumber: 0, openIssueCount: 0, mode })
-          .returning()
-      )[0];
+  // Single-run guard first: a blocked start must not create (or touch) a cycle row.
+  const lock = await takeRunLock(existingCycleId ?? "(new cycle)");
+  try {
+    // When a caller (e.g. the web app's start API route) has already inserted
+    // the iteration_cycles row so it can hand back the run id synchronously,
+    // reuse that row instead of creating a second one. That row's own "mode"
+    // column (set at insert time) is the source of truth for what was
+    // actually requested — the "mode" argument here only matters when this
+    // call creates its own fresh row (standalone CLI usage).
+    const cycle = existingCycleId
+      ? (await db.select().from(iterationCycles).where(eq(iterationCycles.id, existingCycleId)))[0]
+      : (
+          await db
+            .insert(iterationCycles)
+            .values({ cycleNumber: 0, openIssueCount: 0, mode })
+            .returning()
+        )[0];
 
-  if (!cycle) {
-    throw new Error(`No iteration_cycles row found for id ${existingCycleId}`);
+    if (!cycle) {
+      throw new Error(`No iteration_cycles row found for id ${existingCycleId}`);
+    }
+
+    await executeCycleRun(cycle.id, (cycle.mode as CycleMode | undefined) ?? mode, { runLockHeld: true });
+  } finally {
+    await lock.release();
   }
+}
 
-  await executeCycleRun(cycle.id, (cycle.mode as CycleMode | undefined) ?? mode);
+/**
+ * Takes the single-run advisory lock or throws RunLockError. Callers take it
+ * before any DB mutation, so a blocked run records no failure on any cycle row
+ * and closes no Epic.
+ */
+export async function takeRunLock(label: string): Promise<RunLock> {
+  const lock = await acquireRunLock(label);
+  if (!lock) {
+    const err = new RunLockError();
+    logger.error("orchestrate", `${err.message} (refused: cycle ${label})`);
+    throw err;
+  }
+  return lock;
+}
+
+/** Informational: when this cycle's run took the single-run lock. Best-effort. */
+async function stampLockAcquired(cycleId: string): Promise<void> {
+  try {
+    await db.update(iterationCycles).set({ lockAcquiredAt: new Date() }).where(eq(iterationCycles.id, cycleId));
+  } catch (err) {
+    logger.warn("orchestrate", `Could not record lock_acquired_at for cycle ${cycleId}: ${(err as Error)?.message ?? err}`);
+  }
 }
 
 /** Minimal surface of the compiled graph used by executeCycleRun. */
@@ -953,6 +984,8 @@ export interface CycleRunOptions {
   };
   /** Test seam: supplies the compiled graph instead of PostgresSaver + buildGraph(). */
   compileGraph?: () => Promise<CompiledCycleGraph>;
+  /** The caller already holds the single-run lock (and releases it). Otherwise executeCycleRun takes it. */
+  runLockHeld?: boolean;
 }
 
 function initialCycleState(cycleId: string, mode: CycleMode) {
@@ -1019,6 +1052,18 @@ async function resumeInput(compiled: CompiledCycleGraph, cycleId: string, cycleM
  * (sentinel, failed-step record, epic close naming the failed step, endedAt).
  */
 export async function executeCycleRun(cycleId: string, cycleMode: CycleMode, opts: CycleRunOptions = {}): Promise<void> {
+  // Taken before the failure-recording try below: a blocked run must not
+  // record a failure, stamp endedAt or close an Epic.
+  const lock = opts.runLockHeld ? null : await takeRunLock(cycleId);
+  try {
+    await stampLockAcquired(cycleId);
+    await runCycleLocked(cycleId, cycleMode, opts);
+  } finally {
+    await lock?.release();
+  }
+}
+
+async function runCycleLocked(cycleId: string, cycleMode: CycleMode, opts: CycleRunOptions): Promise<void> {
   await runWithCycleLogger(cycleId, async () => {
     const runStartedAt = new Date();
     let phase: "setup" | "graph" = "setup";

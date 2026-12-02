@@ -3,7 +3,7 @@ import { db } from "../db/client.js";
 import { iterationCycles } from "../db/schema.js";
 import { getTrackerProvider } from "../integrations/tracker/factory.js";
 import { logger } from "../lib/logger.js";
-import { executeCycleRun, type CompiledCycleGraph, type CycleMode } from "./graph.js";
+import { executeCycleRun, takeRunLock, type CompiledCycleGraph, type CycleMode } from "./graph.js";
 
 type CycleRow = typeof iterationCycles.$inferSelect;
 type ResumableFields = Pick<CycleRow, "failedNode" | "errorCategory" | "errorMessage" | "endedAt"> & { id?: string };
@@ -41,9 +41,20 @@ export interface ResumeOptions {
  * Epic, same LangGraph thread). Refuses with the canResume reason. The epic
  * is reopened and the failure record cleared only once the checkpoint check
  * decided the cycle runs again, so a resume that fails in setup keeps the
- * original failed step.
+ * original failed step. The single-run lock is taken before anything else
+ * (the row is read and validated under it); a blocked resume throws
+ * RunLockError and changes nothing.
  */
 export async function resumeCycle(cycleId: string, opts: ResumeOptions = {}): Promise<void> {
+  const lock = await takeRunLock(cycleId);
+  try {
+    await resumeCycleLocked(cycleId, opts);
+  } finally {
+    await lock.release();
+  }
+}
+
+async function resumeCycleLocked(cycleId: string, opts: ResumeOptions): Promise<void> {
   const [cycle] = await db.select().from(iterationCycles).where(eq(iterationCycles.id, cycleId));
   if (!cycle) throw new Error(`No iteration_cycles row found for id ${cycleId}`);
 
@@ -83,5 +94,6 @@ export async function resumeCycle(cycleId: string, opts: ResumeOptions = {}): Pr
   await executeCycleRun(cycleId, (cycle.mode as CycleMode | null) ?? "full", {
     resume: { failedNode: cycle.failedNode, beforeRun },
     compileGraph: opts.compileGraph,
+    runLockHeld: true,
   });
 }
