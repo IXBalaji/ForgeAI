@@ -25,7 +25,8 @@ function apiErr(status: number): Error {
 async function settle<T>(p: Promise<T>): Promise<void> {
   let done = false;
   p.then(() => { done = true; }, () => { done = true; });
-  for (let i = 0; i < 200 && !done; i++) {
+  const deadline = Date.now() + 4000;
+  while (!done && Date.now() < deadline) {
     await new Promise((r) => setImmediate(r));
     await vi.advanceTimersByTimeAsync(70_000);
   }
@@ -105,5 +106,24 @@ describe("traceAnthropicAgentSdkQuery", () => {
     await settle(p);
     await assertion;
     expect(queryMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([401, 400])("%i whose message mentions rate limit is NOT retried", async (status) => {
+    queryMock.mockImplementation(() => {
+      throw Object.assign(new Error("rate limit timeout"), { status, headers: {} });
+    });
+    const p = traceAnthropicAgentSdkQuery(base);
+    const assertion = expect(p).rejects.toThrow("rate limit");
+    await settle(p.catch(() => {}));
+    await assertion;
+    expect(queryMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("status-less plain Error with timeout is still retried", async () => {
+    queryMock.mockImplementationOnce(() => { throw new Error("request timeout"); }).mockImplementationOnce(okStream);
+    const p = traceAnthropicAgentSdkQuery(base);
+    await settle(p);
+    await expect(p).resolves.toBeUndefined();
+    expect(queryMock).toHaveBeenCalledTimes(2);
   });
 });

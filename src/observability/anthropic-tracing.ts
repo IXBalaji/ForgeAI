@@ -411,9 +411,12 @@ export async function traceAnthropicAgentSdkQuery(opts: AgentSdkQueryOptions): P
 
       const classified = classifyError(err);
       // Agent SDK often surfaces API failures as plain Errors; keep message heuristics as a fallback.
+      // The regex applies only to status-less errors, so a 400/401 mentioning "rate limit" is not retried.
       const isRetryable =
-        classified.retryable ||
-        /timeout|ECONNRESET|529|overloaded|rate.limit|socket hang up/i.test(lastErr.message);
+        classified.status === undefined
+          ? classified.retryable ||
+            /timeout|ECONNRESET|529|overloaded|rate.limit|socket hang up/i.test(lastErr.message)
+          : classified.retryable;
       if (!isRetryable || isFinalAttempt) break;
       const delay =
         classified.retryAfterMs !== undefined

@@ -32,7 +32,8 @@ const fetchMock = vi.fn();
 async function settle<T>(p: Promise<T>): Promise<void> {
   let done = false;
   p.then(() => { done = true; }, () => { done = true; });
-  for (let i = 0; i < 200 && !done; i++) {
+  const deadline = Date.now() + 4000;
+  while (!done && Date.now() < deadline) {
     await new Promise((r) => setImmediate(r));
     await vi.advanceTimersByTimeAsync(70_000);
   }
@@ -67,5 +68,39 @@ describe("classifyIssues", () => {
     const out = await p;
     expect(out[0].issueType).toBe("design");
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  const badJson = () =>
+    new Response(
+      JSON.stringify({
+        id: "m", type: "message", role: "assistant", model: "m", stop_reason: "end_turn", stop_sequence: null,
+        content: [{ type: "text", text: "SECRET-MODEL-OUTPUT not json" }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+
+  it("parse failure then success on retry -> LLM result used", async () => {
+    fetchMock.mockResolvedValueOnce(badJson()).mockResolvedValueOnce(okResponse("design"));
+    const p = classifyIssues([issue]);
+    await settle(p);
+    const out = await p;
+    expect(out[0].issueType).toBe("design");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("parse failure twice -> fallback flag logged without response content", async () => {
+    fetchMock.mockImplementation(async () => badJson());
+    const p = classifyIssues([issue]);
+    await settle(p);
+    const out = await p;
+    expect(out[0].issueType).toBe("bad_data");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const msg = warn.mock.calls.map((c) => c.join(" ")).join("\n");
+    expect(msg).toContain("classifier.fallback_used");
+    expect(msg).toContain("kind=bad_output");
+    expect(msg).toContain("model=");
+    expect(msg).toContain("attempts=2");
+    expect(msg).not.toContain("SECRET-MODEL-OUTPUT");
   });
 });
