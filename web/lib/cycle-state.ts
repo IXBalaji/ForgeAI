@@ -11,6 +11,8 @@
  * cycle is never "failed", never resumable and never continued.
  */
 
+import { sanitizeLogLine } from "./sanitize";
+
 export const ABANDONED_CATEGORY = "abandoned";
 
 /** failedNode recorded for a cycle whose process died without recording a failure. */
@@ -100,7 +102,7 @@ export function canContinue(
   if (cycle.failedNode && cycle.errorCategory === "permanent" && !opts.force) {
     return {
       ok: false,
-      reason: `Cycle ${cycle.id} failed at step "${cycle.failedNode}" with a permanent error: ${cycle.errorMessage ?? "(no message)"}. Fix the cause first (e.g. credentials, configuration or the request itself), then continue with force once the cause is fixed — or start fresh to abandon this cycle.`,
+      reason: `Cycle ${cycle.id} failed at step "${cycle.failedNode}" with a permanent error: ${cycle.errorMessage === null ? "(no message)" : sanitizeLogLine(cycle.errorMessage)}. Fix the cause first (e.g. credentials, configuration or the request itself), then continue with force once the cause is fixed — or start fresh to abandon this cycle.`,
     };
   }
   return { ok: true };

@@ -21,7 +21,7 @@ import { NextResponse } from "next/server";
 import { eq } from "drizzle-orm";
 import { db, requireDb } from "@/lib/db";
 import { iterationCycles } from "@/lib/schema";
-import { isRunLockHeld, clearActiveRun } from "@/lib/run-registry";
+import { getActiveRun, clearActiveRun } from "@/lib/run-registry";
 import { spawnOrchestrator } from "@/lib/process-runner";
 import { canResumeCycle } from "@/lib/cycle-state";
 import { parseResumeBody } from "@/lib/resume-request";
@@ -50,8 +50,16 @@ export async function POST(
   }
   const { force } = parseResumeBody(raw);
 
-  if (await isRunLockHeld()) {
-    return NextResponse.json({ error: "already_running", cycleId }, { status: 409 });
+  // getActiveRun covers the advisory lock AND the spawn window (lock file
+  // registered, child not yet holding the lock), like the start route.
+  const activeRun = await getActiveRun();
+  if (activeRun.active === true) {
+    return NextResponse.json({ error: "already_running", cycleId: activeRun.cycleId }, { status: 409 });
+  }
+  // Stalled run (lock file left by a dead child): clean up the lock file only.
+  if (activeRun.active === "stalled") {
+    console.log(`[resume] Clearing the lock file of stalled run: cycleId=${activeRun.cycleId}`);
+    await clearActiveRun(activeRun.cycleId);
   }
 
   const database = requireDb();

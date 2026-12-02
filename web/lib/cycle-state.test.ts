@@ -96,3 +96,18 @@ describe("deriveCycleState / isAbandonedCycle — src and web copies agree", () 
     expect(web.STALLED_MESSAGE).toBe(orchestrator.STALLED_MESSAGE);
   });
 });
+
+describe("canContinue redacts secrets in its reason (start route incomplete_cycle_blocked)", () => {
+  it("sanitizes the interpolated errorMessage", async () => {
+    const { canContinue } = await import("./cycle-state");
+    const v = canContinue(
+      { id: "c1", failedNode: "fix", errorCategory: "permanent", errorMessage: "Bearer abc123SECRET sk-ant-xxxx ghp_abcdefgh12345" },
+      {},
+    );
+    expect(v.ok).toBe(false);
+    if (!v.ok) {
+      expect(v.reason).not.toMatch(/abc123SECRET|sk-ant-xxxx|ghp_abcdefgh12345/);
+      expect(v.reason).toContain("[REDACTED]");
+    }
+  });
+});

@@ -2,7 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const state = vi.hoisted(() => ({
   rows: [] as Array<Record<string, unknown>>,
-  lockHeld: false,
+  active: false as boolean | "stalled",
+  activeCycle: "other",
   spawn: vi.fn(),
   clear: vi.fn(),
 }));
@@ -15,7 +16,7 @@ vi.mock("@/lib/db", () => {
   return { db: chain, requireDb: () => chain };
 });
 vi.mock("@/lib/run-registry", () => ({
-  isRunLockHeld: async () => state.lockHeld,
+  getActiveRun: async () => ({ active: state.active, cycleId: state.activeCycle, startedAt: "t" }),
   clearActiveRun: (...a: unknown[]) => state.clear(...a),
 }));
 vi.mock("@/lib/process-runner", () => ({ spawnOrchestrator: (...a: unknown[]) => state.spawn(...a) }));
@@ -30,7 +31,7 @@ const failedRow = (over: Record<string, unknown> = {}) => ({
 
 beforeEach(() => {
   state.rows = [failedRow()];
-  state.lockHeld = false;
+  state.active = false;
   state.spawn.mockReset().mockResolvedValue(4242);
   state.clear.mockReset();
 });
@@ -55,6 +56,13 @@ describe("POST /api/workflow/:cycleId/resume", () => {
     expect(state.spawn).not.toHaveBeenCalled();
   });
 
+  it("redacts secrets in the resume_refused reason", async () => {
+    state.rows = [failedRow({ errorCategory: "permanent", errorMessage: "bad Bearer abc123SECRET sk-ant-xxxx ghp_abcdefgh12345" })];
+    const body = await (await POST(req("{}"), ctx("c1"))).json();
+    expect(body.reason).not.toMatch(/abc123SECRET|sk-ant-xxxx|ghp_abcdefgh12345/);
+    expect(body.reason).toContain("[REDACTED]");
+  });
+
   it("202 and spawns with force for a permanent error when force is true", async () => {
     state.rows = [failedRow({ errorCategory: "permanent" })];
     const res = await POST(req(JSON.stringify({ force: true, junk: 1 })), ctx("c1"));
@@ -69,11 +77,27 @@ describe("POST /api/workflow/:cycleId/resume", () => {
   });
 
   it("409 already_running when the run lock is held", async () => {
-    state.lockHeld = true;
+    state.active = true;
     const res = await POST(req("{}"), ctx("c1"));
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: "already_running", cycleId: "c1" });
+    expect(await res.json()).toEqual({ error: "already_running", cycleId: "other" });
     expect(state.spawn).not.toHaveBeenCalled();
+  });
+
+  it("409 already_running for a registered run in the spawn window (lock free, run registered)", async () => {
+    state.active = true; // getActiveRun reports a live registered spawn even though the advisory lock is free
+    const res = await POST(req("{}"), ctx("c1"));
+    expect(res.status).toBe(409);
+    expect((await res.json()).error).toBe("already_running");
+    expect(state.spawn).not.toHaveBeenCalled();
+    expect(state.clear).not.toHaveBeenCalled();
+  });
+
+  it("clears the lock file of a stalled registration, then continues", async () => {
+    state.active = "stalled";
+    const res = await POST(req("{}"), ctx("c1"));
+    expect(state.clear).toHaveBeenCalledWith("other");
+    expect(res.status).toBe(202);
   });
 
   it("404 for an unknown cycle", async () => {

@@ -12,6 +12,7 @@ const SECRET_PATTERNS = [
   /ANTHROPIC_API_KEY[=:\s]+[^\s"']+/gi,
   /LANGSMITH_API_KEY[=:\s]+[^\s"']+/gi,
   /GITHUB_TOKEN[=:\s]+[^\s"']+/gi,
+  /gh[pousr]_[a-zA-Z0-9]{8,}/g,
   /JIRA_API_TOKEN[=:\s]+[^\s"']+/gi,
 ];
 
