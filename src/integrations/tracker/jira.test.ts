@@ -134,3 +134,75 @@ describe("JiraAdapter.transitionTicket", () => {
     await expect(adapter.transitionTicket("PROJ-1", "In Progress")).rejects.toThrow(JiraAuthError);
   });
 });
+
+describe("JiraAdapter.closeEpic", () => {
+  beforeEach(() => {
+    process.env.PROJECT_KEY = "TEST";
+    process.env.JIRA_BASE_URL = "https://acme.atlassian.net";
+    process.env.JIRA_EMAIL = "bot@acme.com";
+    process.env.JIRA_API_TOKEN = "tok";
+  });
+
+  afterEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+    vi.restoreAllMocks();
+  });
+
+  it("comments then transitions to Done", async () => {
+    const { JiraAdapter } = await import("./jira.js");
+    const adapter = new JiraAdapter();
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce({ ok: true, status: 201, json: async () => ({}) } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ transitions: [{ id: "41", name: "Done" }] }),
+      } as Response)
+      .mockResolvedValueOnce({ ok: true, status: 204, json: async () => null } as Response);
+
+    await adapter.closeEpic("EP-1", "Cycle complete");
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[0][0]).toBe("https://acme.atlassian.net/rest/api/3/issue/EP-1/comment");
+    expect(fetchMock.mock.calls[1][0]).toBe("https://acme.atlassian.net/rest/api/3/issue/EP-1/transitions");
+    const post = fetchMock.mock.calls[2];
+    expect(JSON.parse((post[1] as RequestInit).body as string)).toEqual({ transition: { id: "41" } });
+  });
+
+  it("is a no-op when unconfigured", async () => {
+    delete process.env.JIRA_API_TOKEN;
+    const { JiraAdapter } = await import("./jira.js");
+    const adapter = new JiraAdapter();
+    const fetchMock = vi.spyOn(globalThis, "fetch");
+
+    await expect(adapter.closeEpic("EP-1", "x")).resolves.toBeUndefined();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("posts the comment and does not throw when no Done transition exists", async () => {
+    const { JiraAdapter } = await import("./jira.js");
+    const adapter = new JiraAdapter();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce({ ok: true, status: 201, json: async () => ({}) } as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ transitions: [{ id: "31", name: "To Do" }] }),
+      } as Response);
+
+    await expect(adapter.closeEpic("EP-1", "x")).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toContain("/comment");
+  });
+});
+
+describe("cycleLabel", () => {
+  it("prefixes the cycle id", async () => {
+    process.env.PROJECT_KEY = "TEST";
+    const { cycleLabel } = await import("../../lib/config.js");
+    expect(cycleLabel("abc")).toBe("cycle-abc");
+  });
+});

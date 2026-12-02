@@ -69,3 +69,8 @@ export const DEVELOPER_MAX_TURNS = parseInt(process.env.CLAUDE_DEVELOPER_MAX_TUR
  */
 export const VCS_PROVIDER = process.env.VCS_PROVIDER ?? "github";
 export const TRACKER_PROVIDER = process.env.TRACKER_PROVIDER ?? "jira";
+
+/** Per-cycle Jira label used to group a remediation cycle's tickets. */
+export function cycleLabel(cycleId: string): string {
+  return `cycle-${cycleId}`;
+}

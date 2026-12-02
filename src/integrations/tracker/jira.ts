@@ -6,6 +6,7 @@ import { JiraAuthError, JiraApiError } from "./errors.js";
 import { logger } from "../../lib/logger.js";
 import { adfToMarkdown } from "./adf-to-markdown.js";
 import { LABEL_PREFIX, JIRA_PROJECT_KEY, JIRA_BASE_URL } from "../../lib/config.js";
+import { withRetry } from "../../lib/retry.js";
 import { db } from "../../db/client.js";
 import { iterationCycles } from "../../db/schema.js";
 
@@ -187,6 +188,18 @@ export class JiraAdapter implements TrackerProvider {
       method: "POST",
       body: JSON.stringify({ body: markdownToAdf(body) }),
     });
+  }
+
+  /**
+   * Posts a summary comment on the epic, then moves it to Done. Each Jira call
+   * is retried independently so a failed transition never re-posts the comment.
+   * No-ops when unconfigured; errors after retries propagate to the caller.
+   */
+  async closeEpic(epicKey: string, summaryComment: string): Promise<void> {
+    if (!this.isConfigured()) return;
+    const retry = { retries: 3, delayMs: 1000, backoff: "exponential" as const };
+    await withRetry(() => this.comment(epicKey, summaryComment), { ...retry, label: `jira comment ${epicKey}` });
+    await withRetry(() => this.transitionTicket(epicKey, "Done"), { ...retry, label: `jira close ${epicKey}` });
   }
 
   /** Migrated from the deprecated /rest/api/3/search GET endpoint (Atlassian changelog CHANGE-2046). */

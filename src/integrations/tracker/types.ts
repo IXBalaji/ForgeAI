@@ -28,6 +28,9 @@ export interface TrackerProvider {
   /** Moves a ticket to a named workflow status ("In Progress", "Done", "To Do") — matched case-insensitively. */
   transitionTicket(key: string, statusName: string): Promise<void>;
 
+  /** Posts summaryComment on the epic then transitions it to Done. No-op when unconfigured. */
+  closeEpic(epicKey: string, summaryComment: string): Promise<void>;
+
   /** body is plain Markdown. */
   comment(key: string, body: string): Promise<void>;
 
