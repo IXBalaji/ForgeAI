@@ -5,6 +5,7 @@ import { classifyError } from "../lib/errors/classify.js";
 import { withRetry } from "../lib/retry.js";
 import { logger } from "../lib/logger.js";
 import { redactSecrets } from "../observability/sanitize.js";
+import { agentForNode, startStep } from "./step-tracking.js";
 
 const NODE_ATTEMPTS = 3;
 const RETRYABLE_KINDS = new Set(["transient", "rate_limited", "bad_output"]);
@@ -16,6 +17,8 @@ export interface NodeFailureOptions {
    * already retry internally) — their failure is still recorded.
    */
   retry?: boolean;
+  /** Ticket the node works on (ticket-scoped steps, e.g. fixNext); undefined for cycle-level nodes. */
+  ticketIdOf?: (s: any) => string | undefined;
 }
 
 /**
@@ -32,14 +35,32 @@ export function withNodeFailureRecording<S>(
   const retry = opts.retry ?? true;
   return async (state: S) => {
     let attempts = 0;
+    const maxAttempts = retry ? NODE_ATTEMPTS : 1;
+    const agent = agentForNode(nodeName);
     try {
       return await withRetry(
-        () => {
+        async () => {
           attempts++;
-          return fn(state);
+          const step = await startStep({
+            cycleId: cycleIdOf(state),
+            agent,
+            node: nodeName,
+            ticketId: opts.ticketIdOf?.(state) ?? null,
+            attempt: attempts,
+          });
+          try {
+            const result = await fn(state);
+            await step.finish({ status: "success" });
+            return result;
+          } catch (err) {
+            const classified = classifyError(err);
+            const willRetry = attempts < maxAttempts && RETRYABLE_KINDS.has(classified.kind);
+            await step.finish({ status: willRetry ? "retried" : "failed", error: classified });
+            throw err;
+          }
         },
         {
-          retries: retry ? NODE_ATTEMPTS : 1,
+          retries: maxAttempts,
           delayMs: parseInt(process.env.NODE_RETRY_DELAY_MS ?? "2000", 10),
           backoff: "exponential",
           label: `step ${nodeName}`,

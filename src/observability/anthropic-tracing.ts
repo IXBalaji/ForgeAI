@@ -11,7 +11,7 @@ import { getCurrentRunTree } from "langsmith/traceable";
 import type Anthropic from "@anthropic-ai/sdk";
 import { withRetry } from "../lib/retry.js";
 import { logger } from "../lib/logger.js";
-import { BadOutputError, classifyError } from "../lib/errors/classify.js";
+import { BadOutputError, classifyError, type ClassifiedError } from "../lib/errors/classify.js";
 import { sanitizeForTrace } from "./sanitize.js";
 import {
   getPipelineContext,
@@ -206,6 +206,48 @@ function createAnthropicChildRun(options: AnthropicTraceOptions, inputs: Record<
   }
 }
 
+interface ClaudeStep {
+  finish(r: {
+    status: "success" | "failed" | "retried";
+    error?: ClassifiedError;
+    model?: string;
+    inputTokens?: number;
+    outputTokens?: number;
+  }): Promise<void>;
+}
+
+const NOOP_CLAUDE_STEP: ClaudeStep = { finish: async () => {} };
+
+/**
+ * Opens a child cycle_steps row for one Claude call attempt. The cycle id is the
+ * pipeline run id from the pipeline context; with no context, tracking is skipped.
+ * Never throws.
+ */
+async function beginClaudeStep(options: AnthropicTraceOptions, attempt: number): Promise<ClaudeStep> {
+  try {
+    const cycleId = getPipelineContext()?.pipeline_run_id;
+    if (!cycleId) return NOOP_CLAUDE_STEP;
+    const { startStep, agentForPipelineAgent } = await import("../orchestrator/step-tracking.js");
+    const handle = await startStep({
+      cycleId,
+      agent: agentForPipelineAgent(options.agent_name),
+      node: options.operation_name,
+      attempt,
+    });
+    return {
+      finish: async (r) => {
+        try {
+          await handle.finish({ model: options.model_name, ...r });
+        } catch {
+          // step tracking must not break the pipeline
+        }
+      },
+    };
+  } catch {
+    return NOOP_CLAUDE_STEP;
+  }
+}
+
 function envInt(name: string, def: number): number {
   const n = parseInt(process.env[name] ?? "", 10);
   return Number.isFinite(n) && n > 0 ? n : def;
@@ -248,14 +290,34 @@ export async function traceAnthropicMessagesCreate<T extends Anthropic.Message>(
       timeout: requestTimeoutMs(),
       maxRetries: 0,
     });
+    const attemptsAllowed = maxAttempts();
+    let callAttempt = 0;
     const response = await withRetry(
       async () => {
-        const r = await call(client);
-        assertUsableResponse(r);
-        return r;
+        const attemptNo = ++callAttempt;
+        const step = await beginClaudeStep(options, attemptNo);
+        try {
+          const r = await call(client);
+          assertUsableResponse(r);
+          const usage = r.usage as { input_tokens?: number; output_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number } | undefined;
+          await step.finish({
+            status: "success",
+            model: r.model || options.model_name,
+            inputTokens: (usage?.input_tokens ?? 0) + (usage?.cache_read_input_tokens ?? 0) + (usage?.cache_creation_input_tokens ?? 0),
+            outputTokens: usage?.output_tokens ?? 0,
+          });
+          return r;
+        } catch (err) {
+          const classified = classifyError(err);
+          await step.finish({
+            status: attemptNo < attemptsAllowed && classified.retryable ? "retried" : "failed",
+            error: classified,
+          });
+          throw err;
+        }
       },
       {
-        retries: maxAttempts(),
+        retries: attemptsAllowed,
         delayMs: 1000,
         backoff: "exponential",
         label: `claude ${options.agent_name}.${options.operation_name}`,
@@ -335,6 +397,10 @@ export async function traceAnthropicAgentSdkQuery(opts: AgentSdkQueryOptions): P
       },
     );
 
+    const step = await beginClaudeStep(
+      { agent_name: opts.agent_name, operation_name: opts.operation_name, model_name: opts.model_name },
+      attempt + 1,
+    );
     try {
       const { query } = await import("@anthropic-ai/claude-agent-sdk");
       let sdkResult: SdkUsageResult | null = null;
@@ -362,6 +428,12 @@ export async function traceAnthropicAgentSdkQuery(opts: AgentSdkQueryOptions): P
 
       if (sdkResult?.usage) {
         const usage = extractSdkTokenUsage(sdkResult, opts.model_name);
+        await step.finish({
+          status: "success",
+          model: usage.model_name,
+          inputTokens: usage.input_tokens,
+          outputTokens: usage.output_tokens,
+        });
         await postAnthropicRun(runTree, traceOptions, {
           inputs: opts.inputs,
           outputs: {
@@ -380,6 +452,7 @@ export async function traceAnthropicAgentSdkQuery(opts: AgentSdkQueryOptions): P
           },
         });
       } else {
+        await step.finish({ status: "success", model: opts.model_name, inputTokens: 0, outputTokens: 0 });
         await postAnthropicRun(runTree, traceOptions, {
           inputs: opts.inputs,
           outputs: { note: "SDK session completed without usage metadata" },
@@ -417,6 +490,7 @@ export async function traceAnthropicAgentSdkQuery(opts: AgentSdkQueryOptions): P
           ? classified.retryable ||
             /timeout|ECONNRESET|529|overloaded|rate.limit|socket hang up/i.test(lastErr.message)
           : classified.retryable;
+      await step.finish({ status: !isRetryable || isFinalAttempt ? "failed" : "retried", error: classified });
       if (!isRetryable || isFinalAttempt) break;
       const delay =
         classified.retryAfterMs !== undefined

@@ -4,6 +4,7 @@ import { existsSync, rmSync } from "node:fs";
 import { eq, inArray, desc } from "drizzle-orm";
 import { traceable } from "langsmith/traceable";
 import { db } from "../db/client.js";
+import { setTicketStatus } from "../lib/ticket-status.js";
 import { fixAttempts, tickets, issues, reviewResults } from "../db/schema.js";
 import { run } from "../lib/exec.js";
 import { scopeGuard } from "./scope-guard.js";
@@ -236,13 +237,13 @@ async function _runReviewerAgent(fixAttemptId: string): Promise<ReviewerVerdict>
 
   // Ticket status transition — see architecture doc §01/§06 for the park/flag rules.
   if (verdict === "approved" && guard.flagged) {
-    await db.update(tickets).set({ status: "flagged" }).where(eq(tickets.id, attempt.ticketId));
+    await setTicketStatus(attempt.ticketId, "flagged", "reviewer", "approved but flagged by guard");
     if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "In Review");
   } else if (verdict === "rejected" && attempt.attemptNumber >= 2) {
-    await db.update(tickets).set({ status: "parked" }).where(eq(tickets.id, attempt.ticketId));
+    await setTicketStatus(attempt.ticketId, "parked", "reviewer", "rejected twice");
     if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do");
   } else if (verdict === "rejected") {
-    await db.update(tickets).set({ status: "open" }).where(eq(tickets.id, attempt.ticketId));
+    await setTicketStatus(attempt.ticketId, "open", "reviewer", "rejected, will retry");
     if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do");
   } else if (verdict === "approved") {
     // Clean approval — stays "in_review" in DB; Deploy agent sets "done".

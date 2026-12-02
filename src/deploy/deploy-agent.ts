@@ -2,6 +2,7 @@ import "dotenv/config";
 import { eq, inArray, desc } from "drizzle-orm";
 import { traceable } from "langsmith/traceable";
 import { db } from "../db/client.js";
+import { setTicketStatus } from "../lib/ticket-status.js";
 import { fixAttempts, tickets, deployments, reviewResults } from "../db/schema.js";
 import { getVcsProvider } from "../integrations/vcs/factory.js";
 import { getTrackerProvider } from "../integrations/tracker/factory.js";
@@ -70,7 +71,7 @@ export async function confirmTicketFixed(ticketId: string): Promise<void> {
   const [ticket] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
   if (!ticket) return;
 
-  await db.update(tickets).set({ status: "done" }).where(eq(tickets.id, ticketId));
+  await setTicketStatus(ticketId, "done", "triage", "verified fixed after redeploy");
 
   if (ticket.jiraKey) {
     const [latestAttempt] = await db
@@ -206,7 +207,7 @@ async function _runDeployAgent(fixAttemptId: string): Promise<DeployResult> {
       if (ticket?.jiraKey) {
         await tracker.transitionTicket(ticket.jiraKey, "To Do");
       }
-      await db.update(tickets).set({ status: "open" }).where(eq(tickets.id, attempt.ticketId));
+      await setTicketStatus(attempt.ticketId, "open", "deploy", "merge failed");
       const [deployment] = await db
         .insert(deployments)
         .values({ env: QA_BRANCH, commitSha: "none", tag: null, status: "failed" })
@@ -236,7 +237,7 @@ async function _runDeployAgent(fixAttemptId: string): Promise<DeployResult> {
     })
     .returning();
 
-  await db.update(tickets).set({ status: "done" }).where(eq(tickets.id, attempt.ticketId));
+  await setTicketStatus(attempt.ticketId, "done", "deploy", "merged to QA");
 
   if (ticket?.jiraKey) {
     await postResolutionComment(ticket.jiraKey, {
@@ -321,7 +322,7 @@ async function _deployBranch(
   if (!commitSha) {
     for (const t of allTickets) {
       if (t.jiraKey) await tracker.transitionTicket(t.jiraKey, "To Do");
-      await db.update(tickets).set({ status: "open" }).where(eq(tickets.id, t.id));
+      await setTicketStatus(t.id, "open", "deploy", "batch merge failed");
     }
     if (cycleId) {
       await logAudit({

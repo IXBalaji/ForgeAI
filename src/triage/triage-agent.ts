@@ -1,6 +1,7 @@
 import { eq, and, inArray, isNull } from "drizzle-orm";
 import { traceable } from "langsmith/traceable";
 import { db } from "../db/client.js";
+import { setTicketStatus } from "../lib/ticket-status.js";
 import { issues, tickets } from "../db/schema.js";
 import { getTrackerProvider } from "../integrations/tracker/factory.js";
 import { LABEL_PREFIX, cycleLabel } from "../lib/config.js";
@@ -109,7 +110,7 @@ async function _runTriageAgent(scanRunId: string, epicKey: string | null, cycleI
     }
 
     if (existing?.status === "done") {
-      await db.update(tickets).set({ status: "open", issueIds: [], epicKey }).where(eq(tickets.id, existing.id));
+      await setTicketStatus(existing.id, "open", "triage", "violation resurfaced", { issueIds: [], epicKey });
       if (existing.jiraKey) {
         try {
           await tracker.transitionTicket(existing.jiraKey, "To Do");

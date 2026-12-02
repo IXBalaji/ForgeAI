@@ -6,6 +6,7 @@ import { traceable } from "langsmith/traceable";
 import { traceAnthropicAgentSdkQuery } from "../observability/anthropic-tracing.js";
 import type { PipelineAgentName } from "../observability/pipeline-context.js";
 import { db } from "../db/client.js";
+import { setTicketStatus } from "../lib/ticket-status.js";
 import { tickets, fixAttempts, issues } from "../db/schema.js";
 import { run } from "../lib/exec.js";
 import { getTrackerProvider } from "../integrations/tracker/factory.js";
@@ -192,7 +193,7 @@ async function _runDeveloperAgent(ticketId: string): Promise<DeveloperResult> {
     try { if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do"); } catch (err) {
       logger.warn(`developer`, `Failed to transition ${ticket?.jiraKey} to To Do:`, (err as Error).message?.slice(0, 200));
     }
-    await db.update(tickets).set({ status: "open" }).where(eq(tickets.id, ticketId));
+    await setTicketStatus(ticketId, "open", "developer", "fix did not produce a commit");
     const cleanupLock = await gitRepoMutex.acquire();
     try {
       await run("git", ["worktree", "remove", "--force", worktreeDir], TARGET_REPO_PATH);
@@ -302,7 +303,7 @@ async function _runDeveloperAgent(ticketId: string): Promise<DeveloperResult> {
             try { if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do"); } catch (jiraErr) {
               logger.warn(`developer`, `Failed to transition ${ticket?.jiraKey} to To Do:`, (jiraErr as Error).message?.slice(0, 200));
             }
-            await db.update(tickets).set({ status: "open" }).where(eq(tickets.id, ticketId));
+            await setTicketStatus(ticketId, "open", "developer", "fix did not produce a commit");
             throw err;
           }
           const delay = Math.min(1000 * 2 ** pushAttempt, 10000);
@@ -320,7 +321,7 @@ async function _runDeveloperAgent(ticketId: string): Promise<DeveloperResult> {
       try { if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do"); } catch (err) {
         logger.warn(`developer`, `Failed to transition ${ticket?.jiraKey} to To Do:`, (err as Error).message?.slice(0, 200));
       }
-      await db.update(tickets).set({ status: "open" }).where(eq(tickets.id, ticketId));
+      await setTicketStatus(ticketId, "open", "developer", "fix did not produce a commit");
     } else {
       const [attempt] = await db
         .insert(fixAttempts)
@@ -337,7 +338,7 @@ async function _runDeveloperAgent(ticketId: string): Promise<DeveloperResult> {
 
       fixAttemptId = attempt.id;
 
-      await db.update(tickets).set({ status: "in_review" }).where(eq(tickets.id, ticketId));
+      await setTicketStatus(ticketId, "in_review", "developer", "fix committed");
     }
 
     try {
@@ -388,7 +389,7 @@ async function _fixTicketOnBranch(ticketId: string, worktreeDir: string): Promis
     try { if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do"); } catch (err) {
       logger.warn(`developer`, `Failed to transition ${ticket?.jiraKey} to To Do:`, (err as Error).message?.slice(0, 200));
     }
-    await db.update(tickets).set({ status: "open" }).where(eq(tickets.id, ticketId));
+    await setTicketStatus(ticketId, "open", "developer", "fix did not produce a commit");
     return { ticketId, commitSha: null, jiraKey: ticket?.jiraKey ?? null };
   }
 
@@ -425,7 +426,7 @@ async function _fixTicketOnBranch(ticketId: string, worktreeDir: string): Promis
     try { if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do"); } catch (err) {
       logger.warn(`developer`, `Failed to transition ${ticket?.jiraKey} to To Do:`, (err as Error).message?.slice(0, 200));
     }
-    await db.update(tickets).set({ status: "open" }).where(eq(tickets.id, ticketId));
+    await setTicketStatus(ticketId, "open", "developer", "fix did not produce a commit");
     return { ticketId, commitSha: null, jiraKey: ticket?.jiraKey ?? null };
   }
 
@@ -443,7 +444,7 @@ async function _fixTicketOnBranch(ticketId: string, worktreeDir: string): Promis
   const { stdout: branchOut } = await run("git", ["rev-parse", "--abbrev-ref", "HEAD"], worktreeDir);
   await recordFixAttempts([ticketId], branchOut.trim(), commitSha);
 
-  await db.update(tickets).set({ status: "in_review" }).where(eq(tickets.id, ticketId));
+  await setTicketStatus(ticketId, "in_review", "developer", "fix committed");
 
   return { ticketId, commitSha, jiraKey: ticket?.jiraKey ?? null };
 }

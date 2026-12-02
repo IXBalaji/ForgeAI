@@ -11,6 +11,7 @@ import { logger } from "../lib/logger.js";
 const tracker = getTrackerProvider();
 import { and, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "../db/client.js";
+import { setTicketStatus } from "../lib/ticket-status.js";
 import { scanRuns, issues, tickets as ticketsTable } from "../db/schema.js";
 import { categorize } from "./categorize.js";
 
@@ -106,10 +107,9 @@ async function verifyInReviewTickets(cycleId: string | null, freshFingerprints: 
       }
       logger.info(`triage`, `Verified fixed: ${t.jiraKey ?? t.id} (category "${t.category}") — ${ticketIssues.length} issue(s) no longer reproduce.`);
     } else {
-      await db
-        .update(ticketsTable)
-        .set({ status: "open", issueIds: stillFailing.map((i) => i.id) })
-        .where(eq(ticketsTable.id, t.id));
+      await setTicketStatus(t.id, "open", "triage", "verification: issues still reproduce", {
+        issueIds: stillFailing.map((i) => i.id),
+      });
       if (t.jiraKey) {
         try {
           await tracker.transitionTicket(t.jiraKey, "To Do");
@@ -319,15 +319,11 @@ export async function triageFromReports(opts: {
       if (existingTicket && reopening) {
         // Same-cycle done ticket whose violation resurfaced: reopen it with
         // just the fresh issues (the old ones were verified fixed).
-        await db
-          .update(ticketsTable)
-          .set({
-            status: "open",
-            issueIds,
-            epicKey: epicKey ?? existingTicket.epicKey,
-            jiraKey: existingTicket.jiraKey ?? jiraKey,
-          })
-          .where(eq(ticketsTable.id, existingTicket.id));
+        await setTicketStatus(existingTicket.id, "open", "triage", "violation resurfaced", {
+          issueIds,
+          epicKey: epicKey ?? existingTicket.epicKey,
+          jiraKey: existingTicket.jiraKey ?? jiraKey,
+        });
         logger.info(`triage`, `Reopened this cycle's done ticket ${existingTicket.jiraKey ?? existingTicket.id} for category "${category}" — violation resurfaced (${issueIds.length} issue(s))`);
       } else if (existingTicket) {
         const mergedIds = [...new Set([...((existingTicket.issueIds as string[] | null) ?? []), ...issueIds])];

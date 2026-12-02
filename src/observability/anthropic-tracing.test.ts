@@ -127,3 +127,26 @@ describe("traceAnthropicAgentSdkQuery", () => {
     expect(queryMock).toHaveBeenCalledTimes(2);
   });
 });
+
+describe("Claude call step tracking", () => {
+  it("records a step with model and tokens when a pipeline context exists", async () => {
+    const { runWithPipelineContext } = await import("./pipeline-context.js");
+    const finish = vi.fn().mockResolvedValue(undefined);
+    const startStep = vi.fn().mockResolvedValue({ id: "s1", finish });
+    vi.doMock("../orchestrator/step-tracking.js", async (orig) => ({
+      ...(await orig<typeof import("../orchestrator/step-tracking.js")>()),
+      startStep,
+    }));
+    const call = vi.fn().mockRejectedValueOnce(apiErr(529)).mockResolvedValueOnce(msg({ usage: { input_tokens: 5, output_tokens: 7 } }));
+    const p = runWithPipelineContext({ pipeline_run_id: "cycle-9" }, () => traceAnthropicMessagesCreate(opts, {}, call));
+    await settle(p);
+    await p;
+    vi.doUnmock("../orchestrator/step-tracking.js");
+
+    expect(startStep).toHaveBeenCalledTimes(2);
+    expect(startStep.mock.calls[0][0]).toMatchObject({ cycleId: "cycle-9", agent: "triage", node: "op", attempt: 1 });
+    expect(startStep.mock.calls[1][0]).toMatchObject({ attempt: 2 });
+    expect(finish.mock.calls[0][0]).toMatchObject({ status: "retried" });
+    expect(finish.mock.calls[1][0]).toMatchObject({ status: "success", model: "m", inputTokens: 5, outputTokens: 7 });
+  });
+});

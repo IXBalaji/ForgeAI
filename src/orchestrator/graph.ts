@@ -50,7 +50,8 @@ import { assertTargetRepoConfigured, ensureFreshQaBase, assertRepoReadyForCycle 
 import { validateConfig } from "../lib/preflight.js";
 import { runWithCycleLogger, logger } from "../lib/logger.js";
 import { closeCycleEpic } from "./close-epic.js";
-import { withNodeFailureRecording, recordCycleFailure } from "./node-failure.js";
+import { setTicketStatus, setTicketsStatus } from "../lib/ticket-status.js";
+import { withNodeFailureRecording, recordCycleFailure, type NodeFailureOptions } from "./node-failure.js";
 import { redactSecrets } from "../observability/sanitize.js";
 import { categorizeCycleFailure, formatCycleFailedSentinel } from "./failure-category.js";
 import { acquireRunLock, RunLockError, runLockBusyMessage, type RunLock } from "../lib/run-lock.js";
@@ -207,7 +208,7 @@ export async function recoverDanglingWorkNode(state: typeof CycleState.State) {
   const orphanTicketIds = ticketIds.filter((id) => !recoverableTicketIds.has(id));
   if (orphanTicketIds.length > 0) {
     logger.warn("orchestrate", `${orphanTicketIds.length} in-progress ticket(s) had no recoverable branch — resetting to open.`);
-    await db.update(tickets).set({ status: "open" }).where(inArray(tickets.id, orphanTicketIds));
+    await setTicketsStatus(orphanTicketIds, "open", "orchestrator", "no recoverable branch");
   }
 
   if (byBranch.size === 0) return {};
@@ -255,7 +256,7 @@ export async function recoverDanglingWorkNode(state: typeof CycleState.State) {
   }
 
   if (!recovered) {
-    await db.update(tickets).set({ status: "open" }).where(inArray(tickets.id, group.ticketIds));
+    await setTicketsStatus(group.ticketIds, "open", "orchestrator", "dangling branch could not be recovered");
     return {};
   }
 
@@ -545,7 +546,7 @@ export async function prepareBranchNode(state: typeof CycleState.State) {
     logger.info("orchestrate", `  ${t.jiraKey ?? t.id.slice(0, 8)} — category: "${t.category}", linked issues: ${issueCount}`);
   }
 
-  await db.update(tickets).set({ status: "in_progress" }).where(inArray(tickets.id, ticketIds));
+  await setTicketsStatus(ticketIds, "in_progress", "orchestrator", "branch prepared");
   for (const t of openTickets) {
     if (t.jiraKey) {
       try {
@@ -584,7 +585,7 @@ async function fixNextNode(state: typeof CycleState.State) {
       result = await fixTicketOnBranch(ticketId, state.worktreeDir!);
     } catch (err) {
       logger.error("orchestrate", `✗ ticket ${ticketId.slice(0, 8)} threw an error — skipping.`, (err as Error).message?.slice(0, 300));
-      await db.update(tickets).set({ status: "open" }).where(eq(tickets.id, ticketId));
+      await setTicketStatus(ticketId, "open", "developer", "fix threw an error");
       try {
         const [ticket] = await db.select().from(tickets).where(eq(tickets.id, ticketId));
         if (ticket?.jiraKey) await tracker.transitionTicket(ticket.jiraKey, "To Do");
@@ -724,7 +725,7 @@ async function mergeBranchNode(state: typeof CycleState.State) {
     } catch (err) {
       logger.error("orchestrate", `Merge failed for branch ${state.branch}:`, (err as Error).message?.slice(0, 300));
       for (const ticketId of state.fixedTicketIds) {
-        await db.update(tickets).set({ status: "open" }).where(eq(tickets.id, ticketId));
+        await setTicketStatus(ticketId, "open", "deploy", "merge failed");
       }
       await notifyUnrecoverableError({
         cycleId: state.cycleId,
@@ -788,15 +789,17 @@ async function cleanupNode(state: typeof CycleState.State) {
   // Reset unfixed tickets back to open
   if (state.reviewVerdict === "rejected") {
     for (const ticketId of state.fixedTicketIds) {
-      await db.update(tickets).set({ status: "open" }).where(eq(tickets.id, ticketId));
+      await setTicketStatus(ticketId, "open", "orchestrator", "review rejected");
     }
   }
 
   // Reset any tickets still stuck in in_progress (e.g. agent crashed mid-fix)
   if (state.openTicketIds.length > 0) {
-    await db.update(tickets).set({ status: "open" }).where(
-      and(eq(tickets.status, "in_progress"), inArray(tickets.id, state.openTicketIds)),
-    );
+    const stuck = await db
+      .select()
+      .from(tickets)
+      .where(and(eq(tickets.status, "in_progress"), inArray(tickets.id, state.openTicketIds)));
+    await setTicketsStatus(stuck.map((t) => t.id), "open", "orchestrator", "ticket left in progress at cleanup");
   }
 
   return { branch: null, worktreeDir: null, openTicketIds: [], fixedTicketIds: [], currentTicketIndex: 0 };
@@ -825,7 +828,7 @@ type State = typeof CycleState.State;
  * release opens the PR and sends the report, pushBranch retries internally.
  */
 const NO_RERUN = { retry: false } as const;
-function node(name: string, fn: (s: State) => Promise<Partial<State>>, opts?: { retry: boolean }) {
+function node(name: string, fn: (s: State) => Promise<Partial<State>>, opts?: NodeFailureOptions) {
   return withNodeFailureRecording<State>(name, (s) => s.cycleId, fn, opts);
 }
 
@@ -836,7 +839,7 @@ export function buildGraph() {
     .addNode("triage", node("triage", triageNode))
     .addNode("preProcessEmail", node("preProcessEmail", preProcessEmailNode))
     .addNode("prepareBranch", node("prepareBranch", prepareBranchNode))
-    .addNode("fixNext", node("fixNext", fixNextNode, NO_RERUN))
+    .addNode("fixNext", node("fixNext", fixNextNode, { ...NO_RERUN, ticketIdOf: (s: State) => s.openTicketIds[s.currentTicketIndex] }))
     .addNode("pushBranch", node("pushBranch", pushBranchNode, NO_RERUN))
     .addNode("reviewBranch", node("reviewBranch", reviewBranchNode))
     .addNode("fixBranch", node("fixBranch", fixBranchNode, NO_RERUN))
