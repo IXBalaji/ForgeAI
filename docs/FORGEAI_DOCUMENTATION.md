@@ -104,7 +104,7 @@ Key design points:
 - **Settle delay** — after a merge the scan waits `DEPLOY_SETTLE_MS` (default 150 s) for the CI/CD pipeline to deploy.
 
 ### Ticket lifecycle
-`open → in_progress → in_review → done`, with side exits to `parked` (failed repeatedly) and `flagged` (held out of auto-merge by the scope guard). A previously `done` ticket is reopened if its violation resurfaces.
+`open → in_progress → in_review → done`, with side exits to `parked` (failed repeatedly) and `flagged` (held out of auto-merge by the scope guard). Within a cycle, a `done` ticket is reopened if its violation resurfaces; tickets are never reused across cycles.
 
 ---
 
@@ -128,7 +128,7 @@ Each agent is a plain function with a matching CLI subcommand, so it can run sta
 **What it does:**
 - Reads the scan reports and aggregates violations by rule.
 - Classifies each into `code_change`, `bad_data`, `infrastructure` or `design`, and assigns priority P1–P4 plus labels.
-- Creates (or reuses) a **Jira epic per cycle**, then one Jira ticket per violation category, mirrored into the local `tickets` / `issues` tables. Existing tickets are de-duplicated; a `done` ticket whose violation resurfaces is reopened.
+- Creates a **Jira epic per cycle** (reused when the cycle is resumed), then one Jira ticket per violation category *per cycle* (`tickets.cycle_id`, label `cycle-<id>`), mirrored into the local `tickets` / `issues` tables. De-duplication is scoped to the current cycle; a same-cycle `done` ticket whose violation resurfaced is reopened. Tickets from other cycles are never reopened or updated.
 - **Verification step:** before creating anything, it compares the fresh scan's fingerprints with each `in_review` ticket's original fingerprints. If none still reproduce, the ticket is confirmed fixed (`done`, Jira → Done).
 - `jira-scanner.ts` (`sync:jira`) also pulls pre-existing open Jira tickets labelled `accessibility` into the local DB.
 
@@ -210,7 +210,7 @@ Notes:
 ### 5.1 Jira (issue tracker)
 - **Pattern:** adapter behind a `TrackerProvider` interface (`src/integrations/tracker/`), selected via `TRACKER_PROVIDER` (default `jira`). Nothing outside the adapter depends on Jira-specific APIs or JQL.
 - **API:** Jira Cloud REST v3 — `/rest/api/3/issue`, `/issue/{key}/transitions`, `/issue/{key}/comment`, `/search/jql`. Authenticated with `JIRA_EMAIL` + `JIRA_API_TOKEN`.
-- **Capabilities:** `ensureEpic`, `createTicket`, `updateTicket`, `findExisting` (dedup), `transitionTicket`, `comment`, `search`.
+- **Capabilities:** `ensureEpic`, `createTicket`, `updateTicket`, `findExisting` (dedup, scoped to the cycle by the caller), `transitionTicket`, `comment`, `search`.
 - **Rich text:** Markdown ⇄ Atlassian Document Format converters (`markdown-to-adf.ts`, `adf-to-markdown.ts`, round-trip tested).
 - **Status flow used:** To Do → In Progress → In Review → Done.
 - **Config:** `JIRA_BASE_URL`, `JIRA_EMAIL`, `JIRA_API_TOKEN`, optional `JIRA_PROJECT_KEY` (defaults to `PROJECT_KEY`). If unset, tickets are still created in Postgres only.

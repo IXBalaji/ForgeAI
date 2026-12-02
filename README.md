@@ -36,6 +36,7 @@ Fill in `.env`:
 | `TARGET_FRONTEND_URL`, `TARGET_SCAN_ROUTES` | Scanner agent |
 | `ANTHROPIC_API_KEY` | Developer agent's fix, Reviewer agent's adversarial review, the vision scan source |
 | `CLAUDE_DEVELOPER_MODEL`/`_EFFORT`, `CLAUDE_REVIEWER_MODEL`/`_EFFORT` | optional — model/effort tiering, defaults to Sonnet |
+| `CLAUDE_REQUEST_TIMEOUT_MS`, `CLAUDE_MAX_RETRIES` | optional — per-request timeout (default `120000`) and total attempts per direct Claude call (default `4`); see [Error handling and retries](#error-handling-and-retries) |
 | `SCAN_PA11Y`/`SCAN_VISION` | optional — set to `"false"` to disable a scan source |
 | `JIRA_*` | Triage agent's ticket creation — without it, tickets are still created in Postgres, just not in Jira |
 | `GITHUB_*` | Developer agent's PR, Deploy agent's merge + rollback tag, Release agent's final PR |
@@ -103,14 +104,137 @@ There's also no cap on how many times the outer loop can run if triage keeps
 surfacing tickets — needs fixing in `orchestrator/graph.ts` before a full
 unattended run is trustworthy.
 
+## Cycles, tickets and the parent Epic
+
+Every cycle gets its own Jira **Epic**, and every ticket Triage files in that
+cycle belongs to that Epic. Tickets carry the label `cycle-<id>` and a
+`tickets.cycle_id` column.
+
+- Tickets are **never reused across cycles**: an open, parked or done ticket
+  from an earlier cycle is not reopened, matched or updated - a new cycle files
+  its own.
+- Tickets **are** reused within a cycle. The loop re-triages after every merge,
+  so a category's ticket is matched in any status: open/in-progress/in-review
+  tickets absorb fresh issues, a done ticket whose violation resurfaced is
+  reopened in place, and parked/flagged tickets are left alone.
+- The Epic is **closed with a summary comment at every cycle end** - completed,
+  failed or abandoned (ticket counts by status, plus the failed step and reason
+  for a failure). Resuming a failed cycle reopens its Epic.
+
+## Incomplete cycles and resume
+
+A cycle is **incomplete** when its run failed (a failed step is recorded) or
+died without finishing (it never ended and nothing holds the run lock - it is
+recorded as a transient `process_stalled` failure). A cycle that ended
+normally, or was abandoned, is not incomplete.
+
+Starting a run (`npm run pipeline`, or Start in the web UI) while the latest
+full-mode cycle is incomplete **continues that cycle** - same cycle id, Epic and
+tickets, picking up from the failed step - instead of creating a duplicate
+cycle with duplicate tickets.
+
+```bash
+npm run pipeline -- --fresh        # abandon the incomplete cycle (Epic closed as abandoned, tickets left) and start a new one
+npm run pipeline -- --force        # continue even though the failure was classified permanent
+npm run dev -- resume <cycleId>    # resume one specific failed cycle (add --force for a permanent error)
+```
+
+(`pipeline` and `dev` are `tsx src/cli/index.ts orchestrate` and
+`tsx src/cli/index.ts`; the subcommands are
+`orchestrate [--cycle-id <id>] [--mode <mode>] [--fresh] [--force]` and
+`resume <cycleId> [--force]`.)
+
+A permanent failure (bad credentials, a request that will never succeed) blocks
+the automatic continue until the cause is fixed: re-run with `--force`, or use
+`--fresh`. `--force` only overrides that permanent-error check - it never
+resumes an abandoned or normally-finished cycle.
+
+The failure record on the cycle holds the **failed step**, the **error
+category** (see below), the message and the Anthropic **request id** when there
+is one. The web UI shows it with a **Resume** action (plus **Resume anyway
+(force)** for permanent errors, after confirmation) on the run page and in the
+history step detail, and a **Start fresh** action for abandoning the incomplete
+cycle.
+
+## Error handling and retries
+
+Errors from Claude, Jira, GitHub and the network are classified:
+
+| Class | Meaning | Retried |
+|---|---|---|
+| `transient` | 5xx / 408 / 409, connection resets, timeouts | yes |
+| `rate_limited` | HTTP 429 | yes, honouring `retry-after` |
+| `bad_output` | unusable model output (truncated by `max_tokens`, empty) | yes |
+| `permanent` | other 4xx, auth failures | no |
+| `refusal` | the model declined | no |
+
+Retries use exponential backoff with full jitter, capped at 60 s per wait; a
+`retry-after` header takes precedence. Direct Claude calls run with the SDK's
+own retries disabled (ForgeAI's classified retry is the only layer), a
+per-request timeout, and output validation. Env vars:
+
+- `CLAUDE_REQUEST_TIMEOUT_MS` - per-request timeout, default `120000`.
+- `CLAUDE_MAX_RETRIES` - **total attempts** per call (not extra retries),
+  default `4`.
+
+The issue classifier's heuristic fallback is used only after those retries are
+exhausted, and it logs `classifier.fallback_used` with the error kind, request
+id and attempt count. A failure that survives its retries fails the step and the
+cycle (recorded as above) so it can be resumed.
+
+## Single-run guard
+
+Only one cycle can run at a time. A run takes a **Postgres session-level
+advisory lock** (key `7311001`, per database) on a dedicated connection for its
+whole duration; Postgres releases it automatically if the process dies. It
+applies to the CLI and the web server alike - a second start is refused with
+"Another cycle is running", and that refusal is not recorded as a cycle failure.
+
+Caveats: advisory locks are unreliable behind **PgBouncer in transaction-pooling
+mode**, and the lock is lost if the server drops the idle connection. Use a
+**direct** (non-pooled) connection for `DATABASE_URL`.
+
+## Cycle history
+
+The web UI has a **/history** page listing recent cycles and
+**/history/<cycleId>** for one cycle. The cycle page shows:
+
+- a **swimlane** of agent steps (one lane per agent) with status glyphs and
+  text labels (success, failed, retried, running, skipped), retry attempt
+  numbers, and a step detail panel (error category/message, request id, model,
+  token counts, branch, and a Resume action for the resumable failed step);
+- a **ticket timeline** of each ticket's status history (who moved it, when,
+  and why).
+
+Long idle gaps (longer than the larger of 10 minutes or 20% of the cycle's span,
+e.g. while a failed cycle waited to be resumed) are collapsed into a dashed
+break on the axis, labelled with the idle time.
+
+## Database migration
+
+This change ships an **additive** migration (`drizzle/0005_wandering_toro.sql`):
+new `cycle_steps` and `ticket_status_history` tables, new nullable columns on
+`iteration_cycles` (failure record, `epic_closed_at`, `lock_acquired_at`) and
+`tickets.cycle_id`, plus indexes and foreign keys. It contains no destructive
+statements.
+
+**Apply it before running the new code:**
+
+```bash
+npm run db:migrate
+```
+
+The code selects the new columns, so running against an unmigrated database
+fails. Cycles created before the migration have tickets with no `cycle_id`, so
+they show no tickets or steps in the web UI.
+
 ## What's real vs. what needs verification
 
 - **Verified against the real target app and a real local Postgres:** Scanner
   (axe-core + Lighthouse; Pa11y currently crashes on this specific SPA — a
   `.replace()` error inside HTML CodeSniffer's injected runner, contained by
   `Promise.allSettled` so it doesn't break the rest of the scan, but
-  contributes 0 findings), Triage (categorization, dedup, epic-per-cycle
-  reuse), Developer's git-worktree mechanics (branch/worktree creation against
+  contributes 0 findings), Triage (categorization, dedup, one epic per cycle), Developer's git-worktree mechanics (branch/worktree creation against
   the real repo).
 - **Functional but gated on credentials, degrades gracefully:** Jira ticket
   creation, GitHub PR/merge/rollback-tag, Slack + email notifications.
