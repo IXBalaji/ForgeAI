@@ -2,6 +2,7 @@ import type { AggregatedIssue } from "./report-reader.js";
 import { CLASSIFIER_MODEL } from "../lib/config.js";
 import { traceAnthropicMessagesCreate } from "../observability/anthropic-tracing.js";
 import { logger } from "../lib/logger.js";
+import { classifyError } from "../lib/errors/classify.js";
 
 export type IssueType = "code_change" | "bad_data" | "infrastructure" | "design";
 
@@ -108,7 +109,9 @@ export async function classifyIssues(issues: AggregatedIssue[]): Promise<Classif
       return fallbackClassify(issues);
     }
   } catch (err) {
-    logger.warn(`classifier`, `LLM call failed (${(err as Error).message}), falling back to heuristic classification`);
+    // traceAnthropicMessagesCreate has already retried transient failures; only now fall back.
+    const { kind } = classifyError(err);
+    logger.warn("classifier", `classifier.fallback_used kind=${kind} (LLM call failed after retries: ${(err as Error).message}), using heuristic classification`);
     return fallbackClassify(issues);
   }
 

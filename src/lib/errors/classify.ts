@@ -13,7 +13,7 @@ export interface ClassifiedError {
   message: string;
 }
 
-/** Thrown when the model output is unusable (e.g. stop_reason max_tokens, unparsable). */
+/** Thrown when the model output is unusable (e.g. stop_reason max_tokens, empty). Retryable: sampling may differ. */
 export class BadOutputError extends Error {
   constructor(message: string) {
     super(message);
@@ -54,7 +54,7 @@ export function classifyError(err: unknown): ClassifiedError {
     return { kind: "permanent", retryable: false, message: String(err) };
   }
   const message = err.message;
-  if (err instanceof BadOutputError) return { kind: "bad_output", retryable: false, message };
+  if (err instanceof BadOutputError) return { kind: "bad_output", retryable: true, message };
   if (err instanceof JiraAuthError || err instanceof GitHubAuthError) {
     return { kind: "permanent", retryable: false, status: err.status, message };
   }

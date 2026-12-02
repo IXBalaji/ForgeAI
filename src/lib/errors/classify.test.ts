@@ -49,7 +49,7 @@ describe("classifyError", () => {
     expect(classifyError(new GitHubApiError(404, "GET", "/x", "b"))).toMatchObject({ kind: "permanent", retryable: false });
   });
   it("BadOutputError -> bad_output", () => {
-    expect(classifyError(new BadOutputError("stop_reason max_tokens"))).toMatchObject({ kind: "bad_output" });
+    expect(classifyError(new BadOutputError("stop_reason max_tokens"))).toMatchObject({ kind: "bad_output", retryable: true });
   });
   it("request-id header -> requestId", () => {
     expect(classifyError(anth(500, { "request-id": "req_abc" })).requestId).toBe("req_abc");

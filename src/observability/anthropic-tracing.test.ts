@@ -1,0 +1,109 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import Anthropic from "@anthropic-ai/sdk";
+import { BadOutputError } from "../lib/errors/classify.js";
+
+const queryMock = vi.fn();
+vi.mock("@anthropic-ai/claude-agent-sdk", () => ({ query: (...a: unknown[]) => queryMock(...a) }));
+
+import { traceAnthropicMessagesCreate, traceAnthropicAgentSdkQuery } from "./anthropic-tracing.js";
+
+const opts = { agent_name: "triage", operation_name: "op", model_name: "m" } as any;
+
+function msg(over: Record<string, unknown> = {}): any {
+  return {
+    id: "x", model: "m", stop_reason: "end_turn",
+    content: [{ type: "text", text: "hello" }],
+    usage: { input_tokens: 1, output_tokens: 1 },
+    ...over,
+  };
+}
+function apiErr(status: number): Error {
+  return Object.assign(new Error(`status ${status}`), { status, headers: {} });
+}
+
+/** Drive fake timers until the promise settles (dynamic imports need real ticks). */
+async function settle<T>(p: Promise<T>): Promise<void> {
+  let done = false;
+  p.then(() => { done = true; }, () => { done = true; });
+  for (let i = 0; i < 200 && !done; i++) {
+    await new Promise((r) => setImmediate(r));
+    await vi.advanceTimersByTimeAsync(70_000);
+  }
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
+  process.env.ANTHROPIC_API_KEY = "test";
+  queryMock.mockReset();
+});
+afterEach(() => vi.useRealTimers());
+
+describe("traceAnthropicMessagesCreate", () => {
+  it("retries a 529 then succeeds (2 calls)", async () => {
+    const call = vi.fn().mockRejectedValueOnce(apiErr(529)).mockResolvedValueOnce(msg());
+    const p = traceAnthropicMessagesCreate(opts, {}, call);
+    await settle(p);
+    await expect(p).resolves.toMatchObject({ id: "x" });
+    expect(call).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry 401", async () => {
+    const call = vi.fn().mockRejectedValue(apiErr(401));
+    const p = traceAnthropicMessagesCreate(opts, {}, call);
+    const assertion = expect(p).rejects.toThrow("status 401");
+    await settle(p);
+    await assertion;
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+
+  it("max_tokens response -> BadOutputError after retries", async () => {
+    const call = vi.fn().mockResolvedValue(msg({ stop_reason: "max_tokens" }));
+    const p = traceAnthropicMessagesCreate(opts, {}, call);
+    const assertion = expect(p).rejects.toBeInstanceOf(BadOutputError);
+    await settle(p);
+    await assertion;
+    expect(call.mock.calls.length).toBeGreaterThan(1);
+  });
+
+  it("empty text content -> BadOutputError", async () => {
+    const call = vi.fn().mockResolvedValue(msg({ content: [{ type: "text", text: "  " }] }));
+    const p = traceAnthropicMessagesCreate(opts, {}, call);
+    const assertion = expect(p).rejects.toBeInstanceOf(BadOutputError);
+    await settle(p);
+    await assertion;
+  });
+
+  it("constructs the client with timeout and maxRetries 0", async () => {
+    let seen: Anthropic | undefined;
+    const call = vi.fn(async (c: Anthropic) => { seen = c; return msg(); });
+    await traceAnthropicMessagesCreate(opts, {}, call);
+    expect(seen!.maxRetries).toBe(0);
+    expect(seen!.timeout).toBe(120_000);
+  });
+});
+
+describe("traceAnthropicAgentSdkQuery", () => {
+  const base = { agent_name: "developer", operation_name: "op", model_name: "m", inputs: {}, prompt: "p", sdkOptions: {} } as any;
+  const okStream = () => (async function* () { yield { type: "result", usage: { input_tokens: 1, output_tokens: 1 } }; })();
+
+  it("3 transient failures then success", async () => {
+    queryMock
+      .mockImplementationOnce(() => { throw apiErr(529); })
+      .mockImplementationOnce(() => { throw apiErr(503); })
+      .mockImplementationOnce(() => { throw apiErr(500); })
+      .mockImplementationOnce(okStream);
+    const p = traceAnthropicAgentSdkQuery(base);
+    await settle(p);
+    await expect(p).resolves.toBeUndefined();
+    expect(queryMock).toHaveBeenCalledTimes(4);
+  });
+
+  it("401 aborts after 1 attempt", async () => {
+    queryMock.mockImplementation(() => { throw apiErr(401); });
+    const p = traceAnthropicAgentSdkQuery(base);
+    const assertion = expect(p).rejects.toThrow("status 401");
+    await settle(p);
+    await assertion;
+    expect(queryMock).toHaveBeenCalledTimes(1);
+  });
+});

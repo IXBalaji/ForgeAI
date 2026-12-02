@@ -9,6 +9,9 @@ function isLangSmithTracingEnabled(): boolean {
 }
 import { getCurrentRunTree } from "langsmith/traceable";
 import type Anthropic from "@anthropic-ai/sdk";
+import { withRetry } from "../lib/retry.js";
+import { logger } from "../lib/logger.js";
+import { BadOutputError, classifyError } from "../lib/errors/classify.js";
 import { sanitizeForTrace } from "./sanitize.js";
 import {
   getPipelineContext,
@@ -203,7 +206,37 @@ function createAnthropicChildRun(options: AnthropicTraceOptions, inputs: Record<
   }
 }
 
-/** Wrap a direct @anthropic-ai/sdk messages.create call with LangSmith tracing. */
+function envInt(name: string, def: number): number {
+  const n = parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : def;
+}
+
+/** Per-request timeout (CLAUDE_REQUEST_TIMEOUT_MS, default 120000). */
+function requestTimeoutMs(): number {
+  return envInt("CLAUDE_REQUEST_TIMEOUT_MS", 120_000);
+}
+
+/** Total attempts for a messages.create call (CLAUDE_MAX_RETRIES, default 4). */
+function maxAttempts(): number {
+  return envInt("CLAUDE_MAX_RETRIES", 4);
+}
+
+/** Throws BadOutputError when the response is truncated or has no text. Never includes content. */
+function assertUsableResponse(response: Anthropic.Message): void {
+  if (response.stop_reason === "max_tokens") {
+    throw new BadOutputError("Claude response truncated (stop_reason=max_tokens)");
+  }
+  const hasText = (response.content ?? []).some(
+    (b) => b.type === "text" && typeof b.text === "string" && b.text.trim().length > 0,
+  );
+  if (!hasText) throw new BadOutputError("Claude response had no text content");
+}
+
+/**
+ * Wrap a direct @anthropic-ai/sdk messages.create call with LangSmith tracing,
+ * classified retries (SDK retries are disabled; ours is the only layer), a request
+ * timeout, and output validation.
+ */
 export async function traceAnthropicMessagesCreate<T extends Anthropic.Message>(
   options: AnthropicTraceOptions,
   traceInputs: Record<string, unknown>,
@@ -211,8 +244,28 @@ export async function traceAnthropicMessagesCreate<T extends Anthropic.Message>(
 ): Promise<T> {
   const runTree = createAnthropicChildRun(options, traceInputs);
   try {
-    const client = new (await import("@anthropic-ai/sdk")).default();
-    const response = await call(client);
+    const client = new (await import("@anthropic-ai/sdk")).default({
+      timeout: requestTimeoutMs(),
+      maxRetries: 0,
+    });
+    const response = await withRetry(
+      async () => {
+        const r = await call(client);
+        assertUsableResponse(r);
+        return r;
+      },
+      {
+        retries: maxAttempts(),
+        delayMs: 1000,
+        backoff: "exponential",
+        label: `claude ${options.agent_name}.${options.operation_name}`,
+        onRetry: ({ attempt, waitMs, classified }) =>
+          logger.warn(
+            "claude",
+            `retry requestId=${classified.requestId ?? "n/a"} kind=${classified.kind} attempt=${attempt} model=${options.model_name} waitMs=${waitMs}`,
+          ),
+      },
+    );
     const cache_read_tokens = (response.usage as { cache_read_input_tokens?: number }).cache_read_input_tokens ?? 0;
     const cache_creation_tokens = (response.usage as { cache_creation_input_tokens?: number }).cache_creation_input_tokens ?? 0;
     const inputTokens = response.usage.input_tokens + cache_read_tokens + cache_creation_tokens;
@@ -260,7 +313,7 @@ export interface AgentSdkQueryOptions {
 
 /** Wrap a Claude Agent SDK query() call with LangSmith tracing and optional retries. */
 export async function traceAnthropicAgentSdkQuery(opts: AgentSdkQueryOptions): Promise<void> {
-  const maxRetries = opts.max_retries ?? 0;
+  const maxRetries = opts.max_retries ?? 3;
 
   let lastErr: Error | null = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -356,11 +409,20 @@ export async function traceAnthropicAgentSdkQuery(opts: AgentSdkQueryOptions): P
         status: "error",
       });
 
-      const isRetryable = /timeout|ECONNRESET|529|overloaded|rate.limit|socket hang up/i.test(
-        lastErr.message,
-      );
+      const classified = classifyError(err);
+      // Agent SDK often surfaces API failures as plain Errors; keep message heuristics as a fallback.
+      const isRetryable =
+        classified.retryable ||
+        /timeout|ECONNRESET|529|overloaded|rate.limit|socket hang up/i.test(lastErr.message);
       if (!isRetryable || isFinalAttempt) break;
-      const delay = Math.min(1000 * 2 ** attempt, 30000);
+      const delay =
+        classified.retryAfterMs !== undefined
+          ? Math.min(classified.retryAfterMs, 60_000)
+          : Math.floor(Math.random() * Math.min(1000 * 2 ** attempt, 30000));
+      logger.warn(
+        "claude",
+        `agent-sdk retry requestId=${classified.requestId ?? "n/a"} kind=${classified.kind} attempt=${attempt + 1} model=${opts.model_name} waitMs=${delay}`,
+      );
       await new Promise((r) => setTimeout(r, delay));
     }
   }

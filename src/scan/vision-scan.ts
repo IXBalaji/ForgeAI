@@ -2,6 +2,7 @@ import { chromium } from "playwright";
 import type { RawFinding } from "./axe-scan.js";
 import type { Severity } from "../types/index.js";
 import { logger } from "../lib/logger.js";
+import { withRetry } from "../lib/retry.js";
 
 export interface VisionScanOptions {
   storageState?: string | object;
@@ -51,7 +52,7 @@ export async function runVisionScan(baseUrl: string, routes: string[], options?:
   }
 
   const { default: Anthropic } = await import("@anthropic-ai/sdk");
-  const client = new Anthropic();
+  const client = new Anthropic({ timeout: 120_000, maxRetries: 0 });
 
   const findings: RawFinding[] = [];
   const browser = await chromium.launch();
@@ -65,7 +66,7 @@ export async function runVisionScan(baseUrl: string, routes: string[], options?:
       await page.goto(pageUrl, { waitUntil: "networkidle" });
       const screenshot = await page.screenshot({ fullPage: true });
 
-      const response = await client.messages.create({
+      const response = await withRetry(() => client.messages.create({
         model: VISION_MODEL,
         max_tokens: 2048,
         output_config: { format: { type: "json_schema", schema: FINDINGS_SCHEMA } },
@@ -82,6 +83,16 @@ export async function runVisionScan(baseUrl: string, routes: string[], options?:
             ],
           },
         ],
+      }), {
+        retries: 4,
+        delayMs: 1000,
+        backoff: "exponential",
+        label: "claude vision_scan",
+        onRetry: ({ attempt, waitMs, classified }) =>
+          logger.warn(
+            "vision-scan",
+            `retry requestId=${classified.requestId ?? "n/a"} kind=${classified.kind} attempt=${attempt} model=${VISION_MODEL} waitMs=${waitMs}`,
+          ),
       });
 
       const textBlock = response.content.find((b) => b.type === "text");
