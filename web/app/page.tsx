@@ -196,7 +196,7 @@ export default function Home() {
           allCompleted={!status.failed}
           mode={status.mode}
         />
-        <RunResults status={status} onStartAnother={handleStartAnother} />
+        <RunResults status={status} onStartAnother={handleStartAnother} onResumeSuccess={handleStartSuccess} />
       </main>
     );
   }

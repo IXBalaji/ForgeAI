@@ -61,3 +61,44 @@ describe("cycleTicketsCondition", () => {
     expect(query.params).toEqual(["cycle-1"]);
   });
 });
+
+describe("status includes failure details from the cycle row", () => {
+  const row = (over: Record<string, unknown> = {}) => ({
+    id: "c1", mode: "full", startedAt: new Date("2026-01-01T00:00:00Z"), endedAt: new Date("2026-01-01T01:00:00Z"),
+    failedNode: "fix", errorCategory: "permanent", errorMessage: "bad token Bearer abc.def", errorRequestId: "req_1",
+    failedAt: new Date("2026-01-01T00:59:00Z"), ...over,
+  });
+
+  async function statusFor(rows: Array<Record<string, unknown>>) {
+    vi.resetModules();
+    vi.doMock("./db", () => {
+      const chain: Record<string, unknown> = {};
+      for (const m of ["select", "from", "where", "orderBy", "limit"]) chain[m] = () => chain;
+      chain.then = (resolve: (v: unknown) => unknown) => resolve(rows);
+      return { db: chain, requireDb: () => chain };
+    });
+    const { deriveRunStatus } = await import("./run-status");
+    return deriveRunStatus("c1", [], false, 0);
+  }
+
+  it("exposes failure (message sanitized) and cycleState", async () => {
+    const s = await statusFor([row()]);
+    expect(s.cycleState).toBe("failed");
+    expect(s.failure).toEqual({
+      node: "fix", category: "permanent", message: "bad token [REDACTED]", requestId: "req_1",
+      failedAt: "2026-01-01T00:59:00.000Z",
+    });
+  });
+
+  it("failure is null without a failedNode", async () => {
+    const s = await statusFor([row({ failedNode: null, errorCategory: null, errorMessage: null, errorRequestId: null, failedAt: null })]);
+    expect(s.failure).toBeNull();
+    expect(s.cycleState).toBe("completed");
+  });
+
+  it("abandoned cycles show failure null and cycleState abandoned", async () => {
+    const s = await statusFor([row({ errorCategory: "abandoned" })]);
+    expect(s.failure).toBeNull();
+    expect(s.cycleState).toBe("abandoned");
+  });
+});

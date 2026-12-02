@@ -12,6 +12,8 @@ export type Stage =
 
 export type RunMode = "scan" | "triage" | "full";
 
+import type { CycleState } from "./cycle-state";
+
 export interface RunStatus {
   cycleId: string;
   mode: RunMode;
@@ -48,6 +50,19 @@ export interface RunStatus {
   logsByStage: Record<Stage, string[]>;
   failureCategory: string | null;
   failureReason: string | null;
+  /** Failure recorded on the cycle row (null when none, or when the cycle was abandoned). */
+  failure: RunFailure | null;
+  /** State derived from the cycle row: abandoned cycles are never failed/resumable. */
+  cycleState: CycleState;
+}
+
+/** Failure details from the iteration_cycles row (message is sanitized). */
+export interface RunFailure {
+  node: string;
+  category: string | null;
+  message: string | null;
+  requestId: string | null;
+  failedAt: string | null;
 }
 
 export type Severity = "critical" | "serious" | "moderate" | "minor";

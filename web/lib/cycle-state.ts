@@ -105,3 +105,25 @@ export function canContinue(
   }
   return { ok: true };
 }
+
+/**
+ * Web copy of canResume (src/orchestrator/resume.ts) for the explicit Resume
+ * action: unlike canContinue (start route; a stalled cycle without a failure
+ * record is continuable) a cycle with no recorded failure is always refused.
+ * `force` bypasses only the permanent-error refusal; abandoned is never resumable.
+ */
+export function canResumeCycle(
+  cycle: { id: string; failedNode: string | null; errorCategory: string | null; errorMessage: string | null; endedAt: Date | string | null },
+  opts: { force?: boolean } = {},
+): ContinueVerdict {
+  if (isAbandonedCycle(cycle)) return canContinue(cycle, opts);
+  if (!cycle.failedNode) {
+    return {
+      ok: false,
+      reason: cycle.endedAt
+        ? `Cycle ${cycle.id} completed normally — there is nothing to resume.`
+        : `Cycle ${cycle.id} has no recorded failed step — there is nothing to resume.`,
+    };
+  }
+  return canContinue(cycle, opts);
+}

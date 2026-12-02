@@ -15,10 +15,12 @@ import {
 } from "@/lib/results-constants";
 import { EmptyState, ExternalLink, ResultsSection, SeverityBadge, StatusBadge, SummaryTile, Tag } from "./results-parts";
 import { ErrorPanel } from "./error-panel";
+import { RunFailure } from "./run-failure";
 
 interface RunResultsProps {
   status: RunStatus;
   onStartAnother: () => void;
+  onResumeSuccess: (cycleId: string) => void;
 }
 
 /**
@@ -28,7 +30,7 @@ interface RunResultsProps {
  *   triage → Issues + Tickets
  *   full   → Issues + Tickets (with fix columns)
  */
-export function RunResults({ status, onStartAnother }: RunResultsProps) {
+export function RunResults({ status, onStartAnother, onResumeSuccess }: RunResultsProps) {
   const [data, setData] = useState<RunResultsData | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [isStarting, setIsStarting] = useState(false);
@@ -70,7 +72,9 @@ export function RunResults({ status, onStartAnother }: RunResultsProps) {
         </div>
       </header>
 
-      {status.failed && status.failureReason ? (
+      {status.failure ? (
+        <RunFailure status={status} onResumeSuccess={onResumeSuccess} />
+      ) : status.failed && status.failureReason ? (
         <ErrorPanel error={`${status.failureCategory ? `[${status.failureCategory}] ` : ""}${status.failureReason}`} />
       ) : null}
 

@@ -1,7 +1,9 @@
 import { db, requireDb } from "./db";
 import { iterationCycles, tickets, fixAttempts, reviewResults, deployments } from "./schema";
 import { eq, gte, and, inArray, desc } from "drizzle-orm";
-import type { RunStatus, RunMode, Stage } from "./types";
+import type { RunStatus, RunMode, Stage, RunFailure } from "./types";
+import { deriveCycleState, isAbandonedCycle } from "./cycle-state";
+import { sanitizeLogLine } from "./sanitize";
 
 /**
  * Derive the current status of a workflow run from DB rows + log tail.
@@ -78,6 +80,7 @@ export async function deriveRunStatus(
       },
       logsByStage: filterLogsByStage(logLines),
       ...failure,
+      ...rowFailureFields(cycle),
     };
   }
 
@@ -108,7 +111,37 @@ export async function deriveRunStatus(
     result: null,
     logsByStage,
     ...parseFailureFromLog(logLines),
+    ...rowFailureFields(cycle),
   };
+}
+
+type CycleFailureRow = {
+  endedAt: Date | null;
+  failedNode: string | null;
+  errorCategory: string | null;
+  errorMessage: string | null;
+  errorRequestId: string | null;
+  failedAt: Date | null;
+};
+
+/**
+ * Failure recorded on the cycle row. Null when there is no failed node and for
+ * abandoned cycles (which keep failed_node for history but are never "failed").
+ * The message is sanitized — it becomes browser-visible.
+ */
+export function failureFromCycleRow(cycle: CycleFailureRow): RunFailure | null {
+  if (!cycle.failedNode || isAbandonedCycle(cycle)) return null;
+  return {
+    node: cycle.failedNode,
+    category: cycle.errorCategory,
+    message: cycle.errorMessage === null ? null : sanitizeLogLine(cycle.errorMessage),
+    requestId: cycle.errorRequestId,
+    failedAt: cycle.failedAt?.toISOString() ?? null,
+  };
+}
+
+function rowFailureFields(cycle: CycleFailureRow) {
+  return { failure: failureFromCycleRow(cycle), cycleState: deriveCycleState(cycle) };
 }
 
 /**
