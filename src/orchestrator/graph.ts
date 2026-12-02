@@ -50,6 +50,7 @@ import { assertTargetRepoConfigured, ensureFreshQaBase, assertRepoReadyForCycle 
 import { validateConfig } from "../lib/preflight.js";
 import { runWithCycleLogger, logger } from "../lib/logger.js";
 import { closeCycleEpic } from "./close-epic.js";
+import { withNodeFailureRecording } from "./node-failure.js";
 import { redactSecrets } from "../observability/sanitize.js";
 import { categorizeCycleFailure, formatCycleFailedSentinel } from "./failure-category.js";
 import { LABEL_PREFIX, LABEL_PREFIX_SLUG } from "../lib/config.js";
@@ -813,21 +814,35 @@ export async function releaseNode(state: typeof CycleState.State) {
 
 // ── Graph ──────────────────────────────────────────────────────────────────
 
+type State = typeof CycleState.State;
+
+/**
+ * Every node records its failure on the cycle row (so the cycle can be resumed
+ * from that step). Retrying in the wrapper is on by default; NO_RERUN nodes are
+ * not re-run by the wrapper because a second run is not safe or is already
+ * bounded: fixNext/fixBranch commit agent work, mergeBranch merges into QA,
+ * release opens the PR and sends the report, pushBranch retries internally.
+ */
+const NO_RERUN = { retry: false } as const;
+function node(name: string, fn: (s: State) => Promise<Partial<State>>, opts?: { retry: boolean }) {
+  return withNodeFailureRecording<State>(name, (s) => s.cycleId, fn, opts);
+}
+
 export function buildGraph() {
   const graph = new StateGraph(CycleState)
-    .addNode("recoverDanglingWork", recoverDanglingWorkNode)
-    .addNode("scan", scanNode)
-    .addNode("triage", triageNode)
-    .addNode("preProcessEmail", preProcessEmailNode)
-    .addNode("prepareBranch", prepareBranchNode)
-    .addNode("fixNext", fixNextNode)
-    .addNode("pushBranch", pushBranchNode)
-    .addNode("reviewBranch", reviewBranchNode)
-    .addNode("fixBranch", fixBranchNode)
-    .addNode("mergeBranch", mergeBranchNode)
-    .addNode("cleanup", cleanupNode)
-    .addNode("finish", finishNode)
-    .addNode("release", releaseNode)
+    .addNode("recoverDanglingWork", node("recoverDanglingWork", recoverDanglingWorkNode))
+    .addNode("scan", node("scan", scanNode))
+    .addNode("triage", node("triage", triageNode))
+    .addNode("preProcessEmail", node("preProcessEmail", preProcessEmailNode))
+    .addNode("prepareBranch", node("prepareBranch", prepareBranchNode))
+    .addNode("fixNext", node("fixNext", fixNextNode, NO_RERUN))
+    .addNode("pushBranch", node("pushBranch", pushBranchNode, NO_RERUN))
+    .addNode("reviewBranch", node("reviewBranch", reviewBranchNode))
+    .addNode("fixBranch", node("fixBranch", fixBranchNode, NO_RERUN))
+    .addNode("mergeBranch", node("mergeBranch", mergeBranchNode, NO_RERUN))
+    .addNode("cleanup", node("cleanup", cleanupNode))
+    .addNode("finish", node("finish", finishNode))
+    .addNode("release", node("release", releaseNode, NO_RERUN))
     .addEdge(START, "recoverDanglingWork")
     .addConditionalEdges("recoverDanglingWork", routeAfterRecovery, ["pushBranch", "scan"])
     .addConditionalEdges("scan", routeAfterScan, ["triage", "finish"])
@@ -853,12 +868,22 @@ export function buildGraph() {
  * Failure-path epic close. Must never mask the original error, so everything
  * (including the reason sanitizing) is guarded.
  */
-export async function closeEpicOnFailure(cycleId: string, err: unknown): Promise<void> {
+export async function closeEpicOnFailure(cycleId: string, err: unknown, failedNode?: string | null): Promise<void> {
   try {
     const reason = redactSecrets(categorizeCycleFailure(err).reason).slice(0, 300);
-    await closeCycleEpic(cycleId, "failed", { reason });
+    await closeCycleEpic(cycleId, "failed", failedNode ? { reason, failedNode } : { reason });
   } catch (closeErr) {
     logger.warn("orchestrate", `Could not close epic for failed cycle ${cycleId}: ${(closeErr as Error)?.message ?? closeErr}`);
+  }
+}
+
+/** The failed step the node wrapper recorded on the cycle row (best-effort). */
+async function readRecordedFailedNode(cycleId: string): Promise<string | null> {
+  try {
+    const [row] = await db.select().from(iterationCycles).where(eq(iterationCycles.id, cycleId));
+    return row?.failedNode ?? null;
+  } catch {
+    return null;
   }
 }
 
@@ -886,9 +911,53 @@ async function _runOrchestratorCycle(existingCycleId?: string, mode: CycleMode =
     throw new Error(`No iteration_cycles row found for id ${existingCycleId}`);
   }
 
-  const cycleMode = (cycle.mode as CycleMode | undefined) ?? mode;
+  await executeCycleRun(cycle.id, (cycle.mode as CycleMode | undefined) ?? mode);
+}
 
-  await runWithCycleLogger(cycle.id, async () => {
+/** Minimal surface of the compiled graph used by executeCycleRun. */
+export interface CompiledCycleGraph {
+  invoke(input: unknown, config: Record<string, unknown>): Promise<unknown>;
+  getState(config: { configurable: { thread_id: string } }): Promise<{ next: readonly string[] }>;
+}
+
+export interface CycleRunOptions {
+  /** Continue the cycle's checkpointed thread from the step that failed. */
+  resume?: { failedNode: string | null };
+  /** Test seam: supplies the compiled graph instead of PostgresSaver + buildGraph(). */
+  compileGraph?: () => Promise<CompiledCycleGraph>;
+}
+
+function initialCycleState(cycleId: string, mode: CycleMode) {
+  return {
+    cycleId,
+    cycleNumber: 0,
+    mode,
+    epicKey: null,
+    branch: null,
+    worktreeDir: null,
+    openTicketIds: [],
+    fixedTicketIds: [],
+    currentTicketIndex: 0,
+    reviewVerdict: null,
+    reviewComments: null,
+    retryCount: 0,
+    freshScan: true,
+  };
+}
+
+async function compileWithCheckpointer(): Promise<CompiledCycleGraph> {
+  const checkpointer = PostgresSaver.fromConnString(process.env.DATABASE_URL!);
+  await checkpointer.setup();
+  return buildGraph().compile({ checkpointer }) as unknown as CompiledCycleGraph;
+}
+
+/**
+ * Shared run setup for starting and resuming a cycle: cycle logger, config
+ * check, observability, checkpointer, pipeline context, and the failure path
+ * (sentinel, epic close naming the failed step, endedAt).
+ */
+export async function executeCycleRun(cycleId: string, cycleMode: CycleMode, opts: CycleRunOptions = {}): Promise<void> {
+  await runWithCycleLogger(cycleId, async () => {
     try {
       validateConfig({
         db: true,
@@ -897,7 +966,7 @@ async function _runOrchestratorCycle(existingCycleId?: string, mode: CycleMode =
         github: cycleMode === "full",
       });
 
-      logger.info("orchestrate", `Starting pipeline — cycle ${cycle.id} (mode: ${cycleMode})`);
+      logger.info("orchestrate", `${opts.resume ? "Resuming" : "Starting"} pipeline — cycle ${cycleId} (mode: ${cycleMode})`);
       logger.info(
         "orchestrate",
         `Flow: recoverDanglingWork → scan → [mode=scan? finish : triage (verify + decide)] → [mode=triage? preProcessEmail → finish : preProcessEmail → prepareBranch → fix (all tickets) → push → reviewBranch → mergeBranch (direct, no PR) / fixBranch (autofix) → cleanup → scan → triage → [all resolved?] → release (PR to main + email), else continue]`,
@@ -910,51 +979,53 @@ async function _runOrchestratorCycle(existingCycleId?: string, mode: CycleMode =
       const { initObservability } = await import("../integrations/observability.js");
       await initObservability();
 
-      const checkpointer = PostgresSaver.fromConnString(process.env.DATABASE_URL!);
-      await checkpointer.setup();
+      const compiled = opts.compileGraph ? await opts.compileGraph() : await compileWithCheckpointer();
 
-      const compiled = buildGraph().compile({ checkpointer });
-
-      await runWithPipelineContext({ pipeline_run_id: cycle.id, cycle_number: 0 }, async () =>
-        runIssueResolutionPipeline(async () => {
-          await compiled.invoke(
-            {
-              cycleId: cycle.id,
-              cycleNumber: 0,
-              mode: cycleMode,
-              epicKey: null,
-              branch: null,
-              worktreeDir: null,
-              openTicketIds: [],
-              fixedTicketIds: [],
-              currentTicketIndex: 0,
-              reviewVerdict: null,
-              reviewComments: null,
-              retryCount: 0,
-              freshScan: true,
-            },
-            {
-              configurable: { thread_id: cycle.id },
-              recursionLimit: 100,
-              // Suppresses LangGraph's internal run tracing (_start_, ChannelWrite, node
-              // wrapper runs) — the meaningful agent.* / anthropic.* runs attach directly
-              // to the root "ForgeAI" run instead (see agent-tracing.ts).
-              callbacks: [new SilentLangGraphTracer()],
-            },
+      let input: ReturnType<typeof initialCycleState> | null = initialCycleState(cycleId, cycleMode);
+      if (opts.resume) {
+        // No checkpoint → getState returns an empty snapshot (next: []); a
+        // thread that has nothing left to run looks the same. Either way there
+        // is no step to continue, so start the same cycle over — recoverDanglingWork
+        // picks up any branch work stranded by the failure.
+        const snapshot = await compiled.getState({ configurable: { thread_id: cycleId } });
+        if (snapshot?.next?.length) {
+          input = null;
+          logger.info(
+            "orchestrate",
+            `Resuming cycle ${cycleId} from failed step ${opts.resume.failedNode ?? snapshot.next.join(", ")} (checkpoint next: ${snapshot.next.join(", ")}).`,
           );
+        } else {
+          logger.warn(
+            "orchestrate",
+            `No checkpoint to resume for cycle ${cycleId} (failed step ${opts.resume.failedNode ?? "unknown"}) — falling back to a normal run of the same cycle; stranded branch work is recovered by recoverDanglingWork.`,
+          );
+        }
+      }
+
+      await runWithPipelineContext({ pipeline_run_id: cycleId, cycle_number: 0 }, async () =>
+        runIssueResolutionPipeline(async () => {
+          await compiled.invoke(input, {
+            configurable: { thread_id: cycleId },
+            recursionLimit: 100,
+            // Suppresses LangGraph's internal run tracing (_start_, ChannelWrite, node
+            // wrapper runs) — the meaningful agent.* / anthropic.* runs attach directly
+            // to the root "ForgeAI" run instead (see agent-tracing.ts).
+            callbacks: [new SilentLangGraphTracer()],
+          });
         }),
       );
     } catch (err) {
       const { category, reason } = categorizeCycleFailure(err);
-      logger.error("orchestrate", `Cycle ${cycle.id} failed (${category}): ${reason}`, err);
+      logger.error("orchestrate", `Cycle ${cycleId} failed (${category}): ${reason}`, err);
       logger.error("orchestrate", formatCycleFailedSentinel(category, reason));
-      await closeEpicOnFailure(cycle.id, err);
+      // The node wrapper has already recorded the failed step on the row.
+      await closeEpicOnFailure(cycleId, err, await readRecordedFailedNode(cycleId));
       throw err;
     } finally {
       await db
         .update(iterationCycles)
         .set({ endedAt: new Date() })
-        .where(and(eq(iterationCycles.id, cycle.id), isNull(iterationCycles.endedAt)));
+        .where(and(eq(iterationCycles.id, cycleId), isNull(iterationCycles.endedAt)));
     }
   });
 }

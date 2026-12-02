@@ -50,6 +50,7 @@ const { runReleaseAgent } = await import("../release/release-agent.js");
 const { getTrackerProvider } = await import("../integrations/tracker/factory.js");
 const { getVcsProvider } = await import("../integrations/vcs/factory.js");
 const { runOrchestratorCycle } = await import("../orchestrator/graph.js");
+const { canResume, resumeCycle } = await import("../orchestrator/resume.js");
 const { initObservability, withSpan } = await import("../integrations/observability.js");
 const { db } = await import("../db/client.js");
 const { iterationCycles } = await import("../db/schema.js");
@@ -448,6 +449,23 @@ program
   .option("--mode <mode>", "run depth: scan (report only), triage (scan + tickets, no fixing), full (complete pipeline)", "full")
   .action(async (opts) => {
     await runOrchestratorCycle(opts.cycleId, opts.mode as CycleMode);
+  });
+
+program
+  .command("resume <cycleId>")
+  .description("Continue a failed cycle from the step that failed (same cycle, Epic and tickets)")
+  .action(async (cycleId: string) => {
+    const [cycle] = await db.select().from(iterationCycles).where(eq(iterationCycles.id, cycleId));
+    if (!cycle) {
+      logger.error("cli", `No cycle found with id ${cycleId}.`);
+      process.exit(1);
+    }
+    const verdict = canResume(cycle);
+    if (!verdict.ok) {
+      logger.error("cli", `Cannot resume: ${verdict.reason}`);
+      process.exit(1);
+    }
+    await resumeCycle(cycleId);
   });
 
 program.parseAsync(process.argv).catch((err) => {
