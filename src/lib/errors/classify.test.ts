@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import Anthropic from "@anthropic-ai/sdk";
 import { classifyError, BadOutputError } from "./classify.js";
 import { JiraAuthError, JiraApiError } from "../../integrations/tracker/errors.js";
-import { GitHubAuthError } from "../../integrations/vcs/errors.js";
+import { GitHubAuthError, GitHubApiError } from "../../integrations/vcs/errors.js";
 
 const anth = (status: number, headers: Record<string, string> = {}, type = "api_error") =>
   Anthropic.APIError.generate(status, { type: "error", error: { type, message: "boom" } }, "boom", new Headers(headers));
@@ -38,6 +38,15 @@ describe("classifyError", () => {
     for (const e of [reset, timeout, abort, fetchFailed]) {
       expect(classifyError(e)).toMatchObject({ kind: "transient", retryable: true });
     }
+  });
+  it("Anthropic SDK connection and timeout errors -> transient", () => {
+    expect(classifyError(new Anthropic.APIConnectionTimeoutError())).toMatchObject({ kind: "transient", retryable: true });
+    expect(classifyError(new Anthropic.APIConnectionError({ message: "x" }))).toMatchObject({ kind: "transient", retryable: true });
+  });
+  it("GitHubApiError uses structured status", () => {
+    expect(classifyError(new GitHubApiError(502, "GET", "/x", "b"))).toMatchObject({ kind: "transient", retryable: true, status: 502 });
+    expect(classifyError(new GitHubApiError(429, "GET", "/x", "b"))).toMatchObject({ kind: "rate_limited", retryable: true });
+    expect(classifyError(new GitHubApiError(404, "GET", "/x", "b"))).toMatchObject({ kind: "permanent", retryable: false });
   });
   it("BadOutputError -> bad_output", () => {
     expect(classifyError(new BadOutputError("stop_reason max_tokens"))).toMatchObject({ kind: "bad_output" });

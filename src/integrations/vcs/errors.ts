@@ -8,8 +8,10 @@ export class GitHubAuthError extends Error {
 }
 
 export class GitHubApiError extends Error {
+  readonly status: number;
   constructor(status: number, method: string, path: string, body: string) {
     super(`GitHub API ${method} ${path} failed: ${status} ${body}`);
+    this.status = status;
     this.name = "GitHubApiError";
   }
 }

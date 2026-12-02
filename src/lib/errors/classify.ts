@@ -1,3 +1,4 @@
+import Anthropic from "@anthropic-ai/sdk";
 import { JiraApiError, JiraAuthError } from "../../integrations/tracker/errors.js";
 import { GitHubApiError, GitHubAuthError } from "../../integrations/vcs/errors.js";
 
@@ -60,6 +61,10 @@ export function classifyError(err: unknown): ClassifiedError {
   if (err instanceof JiraApiError || err instanceof GitHubApiError) {
     const status = (err as { status?: number }).status;
     if (typeof status === "number") return { ...fromStatus(status), status, message };
+  }
+
+  if (err instanceof Anthropic.APIConnectionError) {
+    return { kind: "transient", retryable: true, message };
   }
 
   const e = err as Error & { status?: unknown; headers?: unknown; requestID?: unknown; code?: unknown; cause?: unknown };
