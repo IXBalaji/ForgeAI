@@ -258,3 +258,53 @@ describe("routeAfterPreProcessEmail", () => {
     expect(routeAfterPreProcessEmail({ mode: "full" } as any)).toBe("prepareBranch");
   });
 });
+
+describe("epic close wiring", () => {
+  const closeCycleEpic = vi.fn();
+  beforeEach(() => {
+    vi.resetModules();
+    closeCycleEpic.mockReset();
+    vi.doMock("./close-epic.js", () => ({ closeCycleEpic }));
+    vi.doMock("./failure-category.js", () => ({
+      categorizeCycleFailure: (e: Error) => ({ category: "x", reason: e.message }),
+      formatCycleFailedSentinel: () => "",
+    }));
+  });
+
+  it("releaseNode closes the epic as completed after the release agent", async () => {
+    const state: FakeDbState = { rows: { iteration_cycles: [{ id: "c1" }] }, updates: [] };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+    const order: string[] = [];
+    const { runReleaseAgent } = await import("../release/release-agent.js");
+    (runReleaseAgent as any).mockImplementation(async () => { order.push("release"); });
+    closeCycleEpic.mockImplementation(async () => { order.push("close"); });
+    const { releaseNode } = await import("./graph.js");
+    await releaseNode({ cycleId: "c1" } as any);
+    expect(order).toEqual(["release", "close"]);
+    expect(closeCycleEpic).toHaveBeenCalledWith("c1", "completed");
+  });
+
+  it("finishNode closes the epic as completed", async () => {
+    const state: FakeDbState = { rows: { iteration_cycles: [{ id: "c1" }] }, updates: [] };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+    const { finishNode } = await import("./graph.js");
+    await finishNode({ cycleId: "c1", mode: "scan" } as any);
+    expect(state.updates[0].values.endedAt).toBeInstanceOf(Date);
+    expect(closeCycleEpic).toHaveBeenCalledWith("c1", "completed");
+  });
+
+  it("failure path closes the epic with outcome failed and a redacted, truncated reason", async () => {
+    const { closeEpicOnFailure } = await import("./graph.js");
+    await closeEpicOnFailure("c1", new Error("x".repeat(500)));
+    expect(closeCycleEpic).toHaveBeenCalledTimes(1);
+    const [id, outcome, details] = closeCycleEpic.mock.calls[0];
+    expect([id, outcome]).toEqual(["c1", "failed"]);
+    expect(details.reason.length).toBe(300);
+  });
+
+  it("failure path never throws even if closing blows up", async () => {
+    closeCycleEpic.mockRejectedValue(new Error("kaput"));
+    const { closeEpicOnFailure } = await import("./graph.js");
+    await expect(closeEpicOnFailure("c1", new Error("orig"))).resolves.toBeUndefined();
+  });
+});

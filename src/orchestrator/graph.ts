@@ -49,6 +49,8 @@ import { withRetry } from "../lib/retry.js";
 import { assertTargetRepoConfigured, ensureFreshQaBase, assertRepoReadyForCycle } from "../lib/repo-config.js";
 import { validateConfig } from "../lib/preflight.js";
 import { runWithCycleLogger, logger } from "../lib/logger.js";
+import { closeCycleEpic } from "./close-epic.js";
+import { redactSecrets } from "../observability/sanitize.js";
 import { categorizeCycleFailure, formatCycleFailedSentinel } from "./failure-category.js";
 import { LABEL_PREFIX, LABEL_PREFIX_SLUG } from "../lib/config.js";
 import { logAudit } from "../lib/audit-log.js";
@@ -488,9 +490,10 @@ export function routeAfterPreProcessEmail(state: typeof CycleState.State) {
 // "full" runs, but scan/triage runs never reach it, so this is what closes
 // out the iteration_cycles row for them (without it, the run would look
 // perpetually "in progress" to the web dashboard once the process exits).
-async function finishNode(state: typeof CycleState.State) {
+export async function finishNode(state: typeof CycleState.State) {
   logger.info("orchestrate", `"${state.mode}" run complete for cycle ${state.cycleId}.`);
   await db.update(iterationCycles).set({ endedAt: new Date() }).where(eq(iterationCycles.id, state.cycleId));
+  await closeCycleEpic(state.cycleId, "completed");
   return {};
 }
 
@@ -797,11 +800,12 @@ async function cleanupNode(state: typeof CycleState.State) {
   return { branch: null, worktreeDir: null, openTicketIds: [], fixedTicketIds: [], currentTicketIndex: 0 };
 }
 
-async function releaseNode(state: typeof CycleState.State) {
+export async function releaseNode(state: typeof CycleState.State) {
   return runAgentTrace("release", async () => {
     logger.info("orchestrate", `Running release for cycle ${state.cycleId}...`);
     await db.update(iterationCycles).set({ endedAt: new Date() }).where(eq(iterationCycles.id, state.cycleId));
     await runReleaseAgent(state.cycleId);
+    await closeCycleEpic(state.cycleId, "completed");
     logger.info("orchestrate", `Release complete.`);
     return {};
   });
@@ -843,6 +847,19 @@ export function buildGraph() {
     .addEdge("release", END);
 
   return graph;
+}
+
+/**
+ * Failure-path epic close. Must never mask the original error, so everything
+ * (including the reason sanitizing) is guarded.
+ */
+export async function closeEpicOnFailure(cycleId: string, err: unknown): Promise<void> {
+  try {
+    const reason = redactSecrets(categorizeCycleFailure(err).reason).slice(0, 300);
+    await closeCycleEpic(cycleId, "failed", { reason });
+  } catch (closeErr) {
+    logger.warn("orchestrate", `Could not close epic for failed cycle ${cycleId}: ${(closeErr as Error)?.message ?? closeErr}`);
+  }
 }
 
 export async function runOrchestratorCycle(existingCycleId?: string, mode: CycleMode = "full"): Promise<void> {
@@ -931,6 +948,7 @@ async function _runOrchestratorCycle(existingCycleId?: string, mode: CycleMode =
       const { category, reason } = categorizeCycleFailure(err);
       logger.error("orchestrate", `Cycle ${cycle.id} failed (${category}): ${reason}`, err);
       logger.error("orchestrate", formatCycleFailedSentinel(category, reason));
+      await closeEpicOnFailure(cycle.id, err);
       throw err;
     } finally {
       await db
