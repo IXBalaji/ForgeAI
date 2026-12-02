@@ -36,6 +36,13 @@
       "when": 1789457094738,
       "tag": "0004_purple_gorgon",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1796190265656,
+      "tag": "0005_wandering_toro",
+      "breakpoints": true
     }
   ]
 }

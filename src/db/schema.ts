@@ -41,15 +41,21 @@ export const issues = pgTable(
   (table) => [uniqueIndex("issues_fingerprint_idx").on(table.fingerprint)],
 );
 
-export const tickets = pgTable("tickets", {
+export const tickets = pgTable(
+  "tickets",
+  {
   id: id(),
   jiraKey: text("jira_key"),
   epicKey: text("epic_key"),
   category: text("category").notNull(),
   issueIds: jsonb("issue_ids").notNull().default([]),
   status: text("status").notNull().default("open"), // open | in_progress | in_review | parked | flagged | done
+  // Owning cycle; nullable for legacy rows created before per-cycle tickets.
+  cycleId: text("cycle_id").references(() => iterationCycles.id),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+  },
+  (table) => [index("tickets_cycle_id_idx").on(table.cycleId)],
+);
 
 export const fixAttempts = pgTable("fix_attempts", {
   id: id(),
@@ -111,6 +117,16 @@ export const iterationCycles = pgTable("iteration_cycles", {
   mode: text("mode").notNull().default("full"),
   startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
   endedAt: timestamp("ended_at", { withTimezone: true }),
+  // Failure details for a cycle that stopped mid-pipeline (resume support).
+  failedNode: text("failed_node"),
+  errorCategory: text("error_category"),
+  errorMessage: text("error_message"),
+  errorRequestId: text("error_request_id"),
+  failedAt: timestamp("failed_at", { withTimezone: true }),
+  // Set once the cycle's Jira epic is closed; makes epic close idempotent.
+  epicClosedAt: timestamp("epic_closed_at", { withTimezone: true }),
+  // Set when a worker takes the cycle lock for run/resume.
+  lockAcquiredAt: timestamp("lock_acquired_at", { withTimezone: true }),
 });
 
 // Append-only audit trail for every workflow-visible action (PR lifecycle,
@@ -150,4 +166,51 @@ export const reportsGenerated = pgTable(
     generatedAt: timestamp("generated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [uniqueIndex("reports_generated_cycle_type_idx").on(table.cycleId, table.type)],
+);
+
+// One row per agent/node execution within a cycle, for resume and diagnostics.
+export const cycleSteps = pgTable(
+  "cycle_steps",
+  {
+    id: id(),
+    cycleId: text("cycle_id")
+      .notNull()
+      .references(() => iterationCycles.id),
+    agent: text("agent").notNull(),
+    node: text("node").notNull(),
+    ticketId: text("ticket_id").references(() => tickets.id),
+    status: text("status").notNull(), // running | success | failed | retried | skipped
+    attempt: integer("attempt").notNull().default(1),
+    startedAt: timestamp("started_at", { withTimezone: true }).notNull().defaultNow(),
+    endedAt: timestamp("ended_at", { withTimezone: true }),
+    errorCategory: text("error_category"),
+    errorMessage: text("error_message"),
+    requestId: text("request_id"),
+    model: text("model"),
+    inputTokens: integer("input_tokens"),
+    outputTokens: integer("output_tokens"),
+    branch: text("branch"),
+  },
+  (table) => [index("cycle_steps_cycle_id_idx").on(table.cycleId)],
+);
+
+// Append-only history of ticket status transitions.
+export const ticketStatusHistory = pgTable(
+  "ticket_status_history",
+  {
+    id: id(),
+    ticketId: text("ticket_id")
+      .notNull()
+      .references(() => tickets.id),
+    cycleId: text("cycle_id").references(() => iterationCycles.id),
+    fromStatus: text("from_status"),
+    toStatus: text("to_status").notNull(),
+    actor: text("actor").notNull(),
+    at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
+    note: text("note"),
+  },
+  (table) => [
+    index("ticket_status_history_ticket_id_idx").on(table.ticketId),
+    index("ticket_status_history_cycle_id_idx").on(table.cycleId),
+  ],
 );
