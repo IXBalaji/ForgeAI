@@ -39,6 +39,26 @@ export interface TriageFromReportsResult {
   };
 }
 
+/** Statuses whose ticket still accepts fresh issues on re-triage. */
+const UNRESOLVED_STATUSES: string[] = ["open", "in_progress", "in_review"];
+/** Statuses held out of the fix loop; re-triage leaves these tickets untouched. */
+const HELD_STATUSES: string[] = ["parked", "flagged"];
+
+type TicketPayload = ReturnType<typeof buildTicketPayloads>[number];
+
+function resultEntry(payload: TicketPayload, jiraKey: string | null): TriageFromReportsResult["tickets"][number] {
+  return {
+    jiraKey,
+    summary: payload.summary,
+    ruleId: payload.classified.ruleId,
+    issueType: payload.issueType,
+    priority: payload.priority,
+    impact: payload.classified.impact,
+    affectedPages: payload.classified.affectedPages.length,
+    affectedElements: payload.classified.totalNodeCount,
+  };
+}
+
 // Must match the fingerprint formula used when issues are first inserted
 // below, so a re-scan's fingerprints can be compared against a ticket's
 // originally-recorded issueIds.
@@ -183,27 +203,52 @@ export async function triageFromReports(opts: {
     if (!opts.dryRun) {
       const category = categorize(payload.classified.ruleId);
 
-      // Tickets belong to exactly one cycle. The only ticket this payload may
-      // reuse is this cycle's still-unresolved ticket for the same category
-      // (the loop re-triages after each merge, so reuse within a cycle is what
-      // prevents duplicates). Tickets from other cycles — open or done, in the
-      // DB or in Jira — are never reopened, matched or updated. Legacy callers
-      // without a cycleId only match other cycle-less (legacy) rows.
-      // This single lookup drives both the Jira decision and the DB merge
+      // Tickets belong to exactly one cycle: one ticket per category per cycle.
+      // Tickets from other cycles — open or done, in the DB or in Jira — are
+      // never reopened, matched or updated. Legacy callers without a cycleId
+      // only match other cycle-less (legacy) rows. Within this cycle the
+      // category's ticket is matched in ANY status (the loop re-triages after
+      // each merge, so this is what prevents duplicates):
+      //   open/in_progress/in_review → merge fresh issues into it;
+      //   done (violation resurfaced) → reopen it in place;
+      //   parked/flagged → leave it untouched and file nothing.
+      // This single lookup drives both the Jira decision and the DB write
       // below so the two cannot disagree.
-      const [existingTicket] = await db
+      const cycleTickets = await db
         .select()
         .from(ticketsTable)
         .where(
           and(
             cycleId ? eq(ticketsTable.cycleId, cycleId) : isNull(ticketsTable.cycleId),
             eq(ticketsTable.category, category),
-            inArray(ticketsTable.status, ["open", "in_progress", "in_review"]),
           ),
         );
+      const existingTicket =
+        cycleTickets.find((t) => UNRESOLVED_STATUSES.includes(t.status)) ??
+        cycleTickets.find((t) => HELD_STATUSES.includes(t.status)) ??
+        cycleTickets.find((t) => t.status === "done");
 
       const labels = cycleId ? [...payload.labels, cycleLabel(cycleId)] : payload.labels;
       const priority = payload.priority as "P1" | "P2" | "P3" | "P4" | undefined;
+
+      if (existingTicket && HELD_STATUSES.includes(existingTicket.status)) {
+        // Parked (repeatedly rejected) or flagged for a human: re-filing or
+        // re-queuing it would defeat parking. Its issueIds are left as-is too,
+        // so nothing about the held ticket changes.
+        jiraKey = existingTicket.jiraKey;
+        logger.info(`triage`, `Category "${category}" is ${existingTicket.status} in this cycle (${existingTicket.jiraKey ?? existingTicket.id}) — skipped, no new ticket filed`);
+        resultTickets.push(resultEntry(payload, jiraKey));
+        continue;
+      }
+
+      const reopening = existingTicket?.status === "done";
+      if (reopening && existingTicket.jiraKey) {
+        try {
+          await tracker.transitionTicket(existingTicket.jiraKey, "To Do");
+        } catch (err) {
+          logger.warn(`triage`, `Failed to transition ${existingTicket.jiraKey} to To Do: ${(err as Error).message}`);
+        }
+      }
 
       if (existingTicket?.jiraKey) {
         jiraKey = existingTicket.jiraKey;
@@ -271,7 +316,20 @@ export async function triageFromReports(opts: {
         }
       }
 
-      if (existingTicket) {
+      if (existingTicket && reopening) {
+        // Same-cycle done ticket whose violation resurfaced: reopen it with
+        // just the fresh issues (the old ones were verified fixed).
+        await db
+          .update(ticketsTable)
+          .set({
+            status: "open",
+            issueIds,
+            epicKey: epicKey ?? existingTicket.epicKey,
+            jiraKey: existingTicket.jiraKey ?? jiraKey,
+          })
+          .where(eq(ticketsTable.id, existingTicket.id));
+        logger.info(`triage`, `Reopened this cycle's done ticket ${existingTicket.jiraKey ?? existingTicket.id} for category "${category}" — violation resurfaced (${issueIds.length} issue(s))`);
+      } else if (existingTicket) {
         const mergedIds = [...new Set([...((existingTicket.issueIds as string[] | null) ?? []), ...issueIds])];
         await db
           .update(ticketsTable)
@@ -304,16 +362,7 @@ export async function triageFromReports(opts: {
       logger.info("triage", `         Pages: ${payload.classified.affectedPages.length} | Elements: ${payload.classified.totalNodeCount}`);
     }
 
-    resultTickets.push({
-      jiraKey,
-      summary: payload.summary,
-      ruleId: payload.classified.ruleId,
-      issueType: payload.issueType,
-      priority: payload.priority,
-      impact: payload.classified.impact,
-      affectedPages: payload.classified.affectedPages.length,
-      affectedElements: payload.classified.totalNodeCount,
-    });
+    resultTickets.push(resultEntry(payload, jiraKey));
   }
 
   const totalElements = aggregated.reduce((sum, a) => sum + a.totalNodeCount, 0);

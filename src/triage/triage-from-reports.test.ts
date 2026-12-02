@@ -319,6 +319,111 @@ describe("triageFromReports — per-cycle ticket filing", () => {
     expect(state.ticketRows[0]).toMatchObject({ cycleId: "c1", epicKey: "EPIC-C1", jiraKey: "NEW-1", status: "open" });
   });
 
+  it("done ticket in this cycle whose violation resurfaces is reopened — createTicket not called", async () => {
+    const state: FakeState = {
+      ticketRows: [{ id: "ticket-1", jiraKey: "AB-1", epicKey: "EPIC-1", category: "category:label", issueIds: ["issue-gone"], status: "done", cycleId: "cycle-1" }],
+      issueRows: [],
+      ticketUpdates: [],
+      issueUpdates: [],
+    };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+
+    const { triageFromReports } = await import("./triage-from-reports.js");
+    const result = await triageFromReports({ cycleId: "cycle-1", epicKey: "EPIC-1" });
+
+    expect(trackerMock.createTicket).not.toHaveBeenCalled();
+    expect(trackerMock.transitionTicket).toHaveBeenCalledWith("AB-1", "To Do");
+    expect(trackerMock.updateTicket).toHaveBeenCalledWith(expect.objectContaining({ key: "AB-1" }));
+    expect(state.ticketRows).toHaveLength(1);
+    expect(state.ticketRows[0].status).toBe("open");
+    expect(state.ticketRows[0].issueIds).toHaveLength(1);
+    expect(state.ticketRows[0].issueIds).not.toContain("issue-gone");
+    expect(result.dbSync.ticketsCreated).toBe(0);
+  });
+
+  for (const held of ["parked", "flagged"]) {
+    it(`${held} ticket in this cycle — no createTicket, status unchanged, ticket untouched`, async () => {
+      const state: FakeState = {
+        ticketRows: [{ id: "ticket-1", jiraKey: "AB-1", epicKey: "EPIC-1", category: "category:label", issueIds: ["issue-x"], status: held, cycleId: "cycle-1" }],
+        issueRows: [],
+        ticketUpdates: [],
+        issueUpdates: [],
+      };
+      vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+
+      const { triageFromReports } = await import("./triage-from-reports.js");
+      const result = await triageFromReports({ cycleId: "cycle-1", epicKey: "EPIC-1" });
+
+      expect(trackerMock.createTicket).not.toHaveBeenCalled();
+      expect(trackerMock.updateTicket).not.toHaveBeenCalled();
+      expect(trackerMock.transitionTicket).not.toHaveBeenCalled();
+      expect(state.ticketRows).toHaveLength(1);
+      expect(state.ticketRows[0]).toMatchObject({ status: held, issueIds: ["issue-x"] });
+      expect(state.ticketUpdates).toHaveLength(0);
+      expect(result.dbSync.ticketsCreated).toBe(0);
+      expect(result.tickets[0].jiraKey).toBe("AB-1");
+    });
+  }
+
+  it("open ticket of another cycle with the same category — a new ticket is created for this cycle", async () => {
+    const state: FakeState = {
+      ticketRows: [{ id: "ticket-A", jiraKey: "AB-1", epicKey: "EPIC-A", category: "category:label", issueIds: ["issue-a"], status: "open", cycleId: "cycle-A" }],
+      issueRows: [],
+      ticketUpdates: [],
+      issueUpdates: [],
+    };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+
+    const { triageFromReports } = await import("./triage-from-reports.js");
+    await triageFromReports({ cycleId: "cycle-B", epicKey: "EPIC-B" });
+
+    expect(trackerMock.createTicket).toHaveBeenCalledTimes(1);
+    expect(trackerMock.updateTicket).not.toHaveBeenCalled();
+    expect(state.ticketRows[0]).toMatchObject({ status: "open", issueIds: ["issue-a"], epicKey: "EPIC-A" });
+    expect(state.ticketUpdates).toHaveLength(0);
+    expect(state.ticketRows.filter((r) => r.cycleId === "cycle-B")).toHaveLength(1);
+  });
+
+  it("back-fills jiraKey on this cycle's ticket whose earlier Jira create failed", async () => {
+    const state: FakeState = {
+      ticketRows: [{ id: "ticket-1", jiraKey: null, epicKey: "EPIC-1", category: "category:label", issueIds: [], status: "open", cycleId: "cycle-1" }],
+      issueRows: [],
+      ticketUpdates: [],
+      issueUpdates: [],
+    };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+
+    const { triageFromReports } = await import("./triage-from-reports.js");
+    await triageFromReports({ cycleId: "cycle-1", epicKey: "EPIC-1" });
+
+    expect(trackerMock.createTicket).toHaveBeenCalledTimes(1);
+    expect(state.ticketRows).toHaveLength(1);
+    expect(state.ticketRows[0]).toMatchObject({ jiraKey: "NEW-1", status: "open" });
+    expect(state.ticketRows[0].issueIds).toHaveLength(1);
+  });
+
+  it("without a cycleId only cycle-less tickets are matched (isNull path) and no cycle label is added", async () => {
+    const state: FakeState = {
+      ticketRows: [
+        { id: "ticket-cycled", jiraKey: "AB-1", category: "category:label", issueIds: [], status: "open", cycleId: "cycle-A" },
+        { id: "ticket-legacy", jiraKey: "AB-2", category: "category:label", issueIds: [], status: "open", cycleId: null },
+      ],
+      issueRows: [],
+      ticketUpdates: [],
+      issueUpdates: [],
+    };
+    vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
+
+    const { triageFromReports } = await import("./triage-from-reports.js");
+    await triageFromReports({});
+
+    expect(trackerMock.createTicket).not.toHaveBeenCalled();
+    expect(trackerMock.updateTicket).toHaveBeenCalledWith(expect.objectContaining({ key: "AB-2", labels: ["a11y", "TEST"] }));
+    expect(state.ticketRows.find((r) => r.id === "ticket-legacy").issueIds).toHaveLength(1);
+    expect(state.ticketRows.find((r) => r.id === "ticket-cycled").issueIds).toHaveLength(0);
+    expect(state.ticketRows).toHaveLength(2);
+  });
+
   it("dry run writes nothing and calls no tracker mutation", async () => {
     const state: FakeState = { ticketRows: [], issueRows: [], ticketUpdates: [], issueUpdates: [] };
     vi.doMock("../db/client.js", () => ({ db: buildFakeDb(state) }));
