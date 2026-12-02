@@ -16,6 +16,13 @@ export const RUN_LOCK_KEY = 7311001;
 
 export const RUN_LOCK_BUSY_MESSAGE = "Another cycle is running — only one cycle can run at a time.";
 
+/** The busy message, naming the running cycle when it is known. */
+export function runLockBusyMessage(runningCycleId?: string | null): string {
+  return runningCycleId
+    ? `Another cycle (${runningCycleId}) is running — only one cycle can run at a time.`
+    : RUN_LOCK_BUSY_MESSAGE;
+}
+
 /** Thrown when another cycle holds the run lock. Never recorded as a cycle failure. */
 export class RunLockError extends Error {
   constructor(message: string = RUN_LOCK_BUSY_MESSAGE) {
@@ -23,6 +30,23 @@ export class RunLockError extends Error {
     this.name = "RunLockError";
   }
 }
+
+/**
+ * How Postgres shows a single-bigint advisory lock in pg_locks: classid = high
+ * 32 bits, objid = low 32 bits (both unsigned, as oids), objsubid = 1.
+ */
+export function advisoryLockIds(key: number | bigint): { classid: number; objid: number } {
+  const k = BigInt.asUintN(64, BigInt(key));
+  return { classid: Number(k >> 32n), objid: Number(k & 0xffffffffn) };
+}
+
+/** Read-only probe query: never takes the lock. */
+export const RUN_LOCK_PROBE_SQL =
+  "select 1 from pg_locks where locktype = 'advisory' and classid = $1 and objid = $2 and objsubid = 1 and granted";
+
+/** Try-lock attempts in acquireRunLock (belt-and-braces against a lock held only briefly). */
+export const RUN_LOCK_ATTEMPTS = 3;
+export const RUN_LOCK_RETRY_DELAY_MS = 150;
 
 export interface RunLock {
   release(): Promise<void>;
@@ -46,6 +70,7 @@ async function closeQuietly(client: pg.Client): Promise<void> {
 
 /**
  * Takes the run lock on a dedicated connection kept open until `release()`.
+ * Retries the try-lock (RUN_LOCK_ATTEMPTS, RUN_LOCK_RETRY_DELAY_MS apart).
  * Returns null (connection closed) when another session holds it. Connection
  * errors propagate — they are not "busy".
  */
@@ -59,8 +84,11 @@ export async function acquireRunLock(cycleId: string): Promise<RunLock | null> {
   await client.connect();
   let locked = false;
   try {
-    const res = await client.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
-    locked = res.rows[0]?.locked === true;
+    for (let attempt = 1; attempt <= RUN_LOCK_ATTEMPTS && !locked; attempt++) {
+      if (attempt > 1) await new Promise((r) => setTimeout(r, RUN_LOCK_RETRY_DELAY_MS));
+      const res = await client.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
+      locked = res.rows[0]?.locked === true;
+    }
   } finally {
     if (!locked) await closeQuietly(client);
   }
@@ -83,18 +111,17 @@ export async function acquireRunLock(cycleId: string): Promise<RunLock | null> {
 }
 
 /**
- * Probe: try-lock then immediately unlock on a throwaway connection.
- * True when another session holds the lock.
+ * Read-only probe via pg_locks (never takes the lock, so it cannot make a
+ * concurrent acquire fail). True when some session holds the lock.
  */
 export async function isRunLockHeld(): Promise<boolean> {
   const client = newClient();
   client.on("error", () => {});
   await client.connect();
   try {
-    const res = await client.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
-    if (res.rows[0]?.locked !== true) return true;
-    await client.query("select pg_advisory_unlock($1) as unlocked", [RUN_LOCK_KEY]);
-    return false;
+    const { classid, objid } = advisoryLockIds(RUN_LOCK_KEY);
+    const res = await client.query(RUN_LOCK_PROBE_SQL, [classid, objid]);
+    return res.rows.length > 0;
   } finally {
     await closeQuietly(client);
   }

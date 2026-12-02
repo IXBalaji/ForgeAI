@@ -63,27 +63,30 @@ function isProcessAlive(pid: number): boolean {
 }
 
 /**
- * Probe the orchestrator's single-run lock: try-lock then immediately unlock
- * on a pooled connection. True when another session holds it. If the unlock
- * fails the connection is destroyed (so the pooled session cannot keep the
- * lock). Copy of isRunLockHeld in src/lib/run-lock.ts (web has its own pool).
+ * How Postgres shows a single-bigint advisory lock in pg_locks: classid = high
+ * 32 bits, objid = low 32 bits (unsigned), objsubid = 1. Copy of
+ * advisoryLockIds in src/lib/run-lock.ts.
+ */
+export function advisoryLockIds(key: number | bigint): { classid: number; objid: number } {
+  const k = BigInt.asUintN(64, BigInt(key));
+  return { classid: Number(k >> BigInt(32)), objid: Number(k & BigInt(0xffffffff)) };
+}
+
+/**
+ * Probe the orchestrator's single-run lock READ-ONLY via pg_locks — it never
+ * takes the lock, so polling cannot make a starting run fail. True when some
+ * session holds it. Copy of isRunLockHeld in src/lib/run-lock.ts (web has its
+ * own pool).
  */
 export async function isRunLockHeld(): Promise<boolean> {
   const pool = getPgPool();
   if (!pool) throw new Error("DATABASE_URL is required in the root .env file");
-  const client = await pool.connect();
-  let destroy = false;
-  try {
-    const res = await client.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
-    if (res.rows[0]?.locked !== true) return true;
-    await client.query("select pg_advisory_unlock($1) as unlocked", [RUN_LOCK_KEY]);
-    return false;
-  } catch (err) {
-    destroy = true;
-    throw err;
-  } finally {
-    client.release(destroy);
-  }
+  const { classid, objid } = advisoryLockIds(RUN_LOCK_KEY);
+  const res = await pool.query(
+    "select 1 from pg_locks where locktype = 'advisory' and classid = $1 and objid = $2 and objsubid = 1 and granted",
+    [classid, objid],
+  );
+  return res.rows.length > 0;
 }
 
 /** isRunLockHeld, or null when it cannot be determined (no DB / DB error). */

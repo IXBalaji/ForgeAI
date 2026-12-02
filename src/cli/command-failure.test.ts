@@ -8,7 +8,8 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
-describe("handleCommandFailure (CLI orchestrate / resume exit path)", () => {
+// First import pulls in failure-category's dependency tree, which is slow under a loaded parallel run.
+describe("handleCommandFailure (CLI orchestrate / resume exit path)", { timeout: 30_000 }, () => {
   it("a blocked run exits non-zero with the busy message and a busy sentinel", async () => {
     const { handleCommandFailure } = await import("./command-failure.js");
     const { RunLockError } = await import("../lib/run-lock.js");

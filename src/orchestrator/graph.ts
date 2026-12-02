@@ -53,7 +53,7 @@ import { closeCycleEpic } from "./close-epic.js";
 import { withNodeFailureRecording, recordCycleFailure } from "./node-failure.js";
 import { redactSecrets } from "../observability/sanitize.js";
 import { categorizeCycleFailure, formatCycleFailedSentinel } from "./failure-category.js";
-import { acquireRunLock, RunLockError, type RunLock } from "../lib/run-lock.js";
+import { acquireRunLock, RunLockError, runLockBusyMessage, type RunLock } from "../lib/run-lock.js";
 import { LABEL_PREFIX, LABEL_PREFIX_SLUG } from "../lib/config.js";
 import { logAudit } from "../lib/audit-log.js";
 import { notifyUnrecoverableError } from "../lib/notify.js";
@@ -953,11 +953,27 @@ async function _runOrchestratorCycle(existingCycleId?: string, mode: CycleMode =
 export async function takeRunLock(label: string): Promise<RunLock> {
   const lock = await acquireRunLock(label);
   if (!lock) {
-    const err = new RunLockError();
+    const err = new RunLockError(runLockBusyMessage(await findLockHolderCycleId()));
     logger.error("orchestrate", `${err.message} (refused: cycle ${label})`);
     throw err;
   }
   return lock;
+}
+
+/**
+ * Best-effort id of the cycle holding the run lock: the open cycle that most
+ * recently stamped lock_acquired_at. Null when unknown.
+ */
+async function findLockHolderCycleId(): Promise<string | null> {
+  try {
+    const open = await db.select().from(iterationCycles).where(isNull(iterationCycles.endedAt));
+    const holder = open
+      .filter((r) => r.lockAcquiredAt)
+      .sort((a, b) => b.lockAcquiredAt!.getTime() - a.lockAcquiredAt!.getTime())[0];
+    return holder?.id ?? null;
+  } catch {
+    return null;
+  }
 }
 
 /** Informational: when this cycle's run took the single-run lock. Best-effort. */

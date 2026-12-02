@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { fakePgModule, isKeyLocked, resetFakePg } from "../../src/test-support/fake-pg";
+import { fakePgModule, fakePgStats, isKeyLocked, resetFakePg } from "../../src/test-support/fake-pg";
 
 // Never touch the real repo's .run/ directory: run-registry resolves it from cwd at import time.
 const tmp = mkdtempSync(join(tmpdir(), "forge-run-registry-"));
@@ -89,6 +89,22 @@ describe("isRunLockHeld (web copy)", () => {
     await other.end();
     expect(await isRunLockHeld()).toBe(false);
     expect(isKeyLocked(RUN_LOCK_KEY)).toBe(false);
+  });
+});
+
+describe("isRunLockHeld (web copy) — read-only probe", () => {
+  it("never issues a try-lock; two concurrent probes report false when free, true while held", async () => {
+    const { isRunLockHeld, advisoryLockIds } = await import("./run-registry");
+    expect(advisoryLockIds(RUN_LOCK_KEY)).toEqual({ classid: 0, objid: 7311001 });
+    expect(advisoryLockIds(-1)).toEqual({ classid: 0xffffffff, objid: 0xffffffff });
+    expect(await Promise.all([isRunLockHeld(), isRunLockHeld()])).toEqual([false, false]);
+    expect(fakePgStats.tryLocks).toBe(0);
+
+    const other = await holdLockElsewhere();
+    const triesBefore = fakePgStats.tryLocks;
+    expect(await Promise.all([isRunLockHeld(), isRunLockHeld()])).toEqual([true, true]);
+    expect(fakePgStats.tryLocks).toBe(triesBefore);
+    await other.end();
   });
 });
 

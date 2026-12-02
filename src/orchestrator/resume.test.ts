@@ -520,6 +520,20 @@ describe("single-run advisory lock", () => {
     await other.end();
   });
 
+  it("the busy message names the running cycle (open row with lock_acquired_at)", async () => {
+    rows.iteration_cycles.push(
+      cycleRow({ id: "old-run", lockAcquiredAt: new Date("2026-12-01"), endedAt: new Date("2026-12-01") }),
+      cycleRow({ id: "running-1", lockAcquiredAt: new Date("2026-12-02T10:00:00Z") }),
+      cycleRow({ id: "stale-open", lockAcquiredAt: new Date("2026-12-02T08:00:00Z") }),
+    );
+    const other = await holdLockElsewhere();
+    const { runOrchestratorCycle } = await import("./graph.js");
+
+    await expect(runOrchestratorCycle("c1", "full")).rejects.toThrow("Another cycle (running-1) is running — only one cycle can run at a time.");
+    expect(rows.iteration_cycles[0]).toMatchObject({ ...FAILURE_COLUMNS, endedAt: null });
+    await other.end();
+  });
+
   it("resumeCycle throws RunLockError when held — failure record kept, epic not reopened, graph not run", async () => {
     const failedAt = new Date("2026-12-01");
     rows.iteration_cycles = [cycleRow({ failedNode: "reviewBranch", errorCategory: "transient", errorMessage: "overloaded", failedAt, endedAt: failedAt, epicClosedAt: failedAt })];

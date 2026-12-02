@@ -76,7 +76,78 @@ describe("isRunLockHeld", () => {
   });
 });
 
+describe("fix round 1: read-only probe + retry", () => {
+  it("advisoryLockIds splits the bigint key into unsigned high/low 32 bits", async () => {
+    const { advisoryLockIds, RUN_LOCK_KEY } = await import("./run-lock.js");
+    expect(advisoryLockIds(RUN_LOCK_KEY)).toEqual({ classid: 0, objid: 7311001 });
+    expect(advisoryLockIds(2 ** 32 + 5)).toEqual({ classid: 1, objid: 5 });
+    expect(advisoryLockIds(-1)).toEqual({ classid: 0xffffffff, objid: 0xffffffff });
+    expect(advisoryLockIds(-(2n ** 63n))).toEqual({ classid: 0x80000000, objid: 0 });
+  });
+
+  it("the probe is read-only: it never issues a try-lock", async () => {
+    const { isRunLockHeld } = await import("./run-lock.js");
+    await isRunLockHeld();
+    expect(fakePgStats.tryLocks).toBe(0);
+  });
+
+  it("a probe running while the lock is free never makes a concurrent acquire fail", async () => {
+    const { acquireRunLock, isRunLockHeld } = await import("./run-lock.js");
+    const [p1, lock, p2] = await Promise.all([isRunLockHeld(), acquireRunLock("c1"), isRunLockHeld()]);
+    expect(lock).not.toBeNull();
+    expect(fakePgStats.tryLocks).toBe(1); // only the acquire tried to lock
+    expect(typeof p1).toBe("boolean");
+    expect(typeof p2).toBe("boolean");
+    await lock!.release();
+  });
+
+  it("two concurrent probes both report false when free", async () => {
+    const { isRunLockHeld } = await import("./run-lock.js");
+    expect(await Promise.all([isRunLockHeld(), isRunLockHeld()])).toEqual([false, false]);
+  });
+
+  it("probe reports true while held (also by another connection)", async () => {
+    const { isRunLockHeld, RUN_LOCK_KEY } = await import("./run-lock.js");
+    const other = new fakePgModule.Client({});
+    await other.connect();
+    await other.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
+    expect(await Promise.all([isRunLockHeld(), isRunLockHeld()])).toEqual([true, true]);
+    await other.end();
+    expect(await isRunLockHeld()).toBe(false);
+  });
+
+  it("acquire succeeds when the lock is held only briefly (released after ~100 ms)", async () => {
+    const { acquireRunLock, RUN_LOCK_KEY } = await import("./run-lock.js");
+    const other = new fakePgModule.Client({});
+    await other.connect();
+    await other.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
+    setTimeout(() => void other.end(), 100);
+
+    const lock = await acquireRunLock("c1");
+    expect(lock).not.toBeNull();
+    expect(fakePgStats.tryLocks).toBeGreaterThanOrEqual(3); // holder + failed attempt + successful retry
+    await lock!.release();
+  });
+
+  it("gives up after 3 attempts when the lock stays held", async () => {
+    const { acquireRunLock, RUN_LOCK_KEY } = await import("./run-lock.js");
+    const other = new fakePgModule.Client({});
+    await other.connect();
+    await other.query("select pg_try_advisory_lock($1) as locked", [RUN_LOCK_KEY]);
+    const tries = fakePgStats.tryLocks;
+    expect(await acquireRunLock("c1")).toBeNull();
+    expect(fakePgStats.tryLocks - tries).toBe(3);
+    await other.end();
+  });
+});
+
 describe("RunLockError", () => {
+  it("names the running cycle when known", async () => {
+    const { runLockBusyMessage, RUN_LOCK_BUSY_MESSAGE } = await import("./run-lock.js");
+    expect(runLockBusyMessage("abc-1")).toBe("Another cycle (abc-1) is running — only one cycle can run at a time.");
+    expect(runLockBusyMessage(null)).toBe(RUN_LOCK_BUSY_MESSAGE);
+  });
+
   it("carries the busy message and is categorized 'busy'", async () => {
     const { RunLockError, RUN_LOCK_BUSY_MESSAGE } = await import("./run-lock.js");
     const { categorizeCycleFailure } = await import("../orchestrator/failure-category.js");
