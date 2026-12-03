@@ -26,7 +26,7 @@ interface CycleSwimlaneProps {
 /** One lane per agent on a shared time axis; each step is a keyboard-operable button. */
 export function CycleSwimlane({ steps, live, now, selectedId, onSelect }: CycleSwimlaneProps) {
   if (steps.length === 0) {
-    return <p className="muted">No step data was recorded for this cycle.</p>;
+    return <p className="muted-text">No step data was recorded for this cycle.</p>;
   }
   const layout = layoutSteps(steps, { live, now });
   const byId = new Map(steps.map((s) => [s.id, s]));
@@ -111,7 +111,7 @@ export function CycleSwimlane({ steps, live, now, selectedId, onSelect }: CycleS
         <li><span className="step-bar step-bar--retried step-bar--legend" aria-hidden="true">↻</span> retried</li>
         <li><span className="step-bar step-bar--running step-bar--legend" aria-hidden="true">…</span> running</li>
         <li><span className="step-bar step-bar--skipped step-bar--legend" aria-hidden="true">–</span> skipped</li>
-        <li className="muted">Total span {formatDuration(layout.totalMs)}</li>
+        <li className="muted-text">Total span {formatDuration(layout.totalMs)}</li>
       </ul>
     </div>
   );

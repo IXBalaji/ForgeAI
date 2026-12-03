@@ -90,7 +90,7 @@ export function StepDetail({ step, cycleId, now, resumeAction, onClose, onResume
           {step.agent} · {step.node}
           {step.jiraKey ? ` · ${step.jiraKey}` : ""}
         </h3>
-        <button type="button" className="button-secondary button-small" onClick={onClose}>
+        <button type="button" className="btn btn--secondary btn--sm" onClick={onClose}>
           Close details
         </button>
       </div>
@@ -118,13 +118,13 @@ export function StepDetail({ step, cycleId, now, resumeAction, onClose, onResume
       </dl>
       {error ? <p role="alert">{error}</p> : null}
       {resumeAction === "plain" ? (
-        <button type="button" className="button-secondary" onClick={() => void resume(false)} disabled={resuming}>
+        <button type="button" className="btn btn--secondary" onClick={() => void resume(false)} disabled={resuming}>
           {resuming ? "Resuming..." : "Resume"}
         </button>
       ) : null}
       {resumeAction === "force" ? (
         <>
-          <button type="button" className="button-secondary" onClick={() => setDialogOpen(true)} disabled={resuming}>
+          <button type="button" className="btn btn--secondary" onClick={() => setDialogOpen(true)} disabled={resuming}>
             Resume anyway (force)
           </button>
           <ConfirmationDialog

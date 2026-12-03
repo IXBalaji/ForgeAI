@@ -1,41 +1,91 @@
-import type { CycleSummary } from "@/lib/history-types";
-import { formatDuration } from "@/lib/history-layout";
+"use client";
 
-export const STATE_GLYPH: Record<string, string> = { running: "…", completed: "✓", failed: "✕", abandoned: "⊘" };
+import { useState } from "react";
+import Link from "next/link";
+import type { CycleHistory } from "@/lib/history-types";
+import { cycleHeadline, recoveredFailures } from "@/lib/cycle-stages";
+import { fmtDateTimeUtc } from "@/lib/format";
+import { buildStartRequestBody } from "@/lib/start-request";
+import { MODE_LABEL } from "@/lib/results-constants";
+import type { RunMode } from "@/lib/types";
+import { Icon, StateBadge } from "../ui";
 
-/** State badge: glyph + text, never colour alone. */
-export function StateBadge({ state }: { state: CycleSummary["state"] }) {
+export { StateBadge };
+
+export function CycleHeader({ data }: { data: CycleHistory }) {
+  const { cycle, steps, tickets } = data;
+  const recovered = recoveredFailures(steps);
   return (
-    <span className={`state-badge state-badge--${state}`}>
-      <span aria-hidden="true">{STATE_GLYPH[state]} </span>
-      {state}
-    </span>
+    <header className="cycle-header">
+      <Link href="/history" className="back-link">
+        <Icon name="chevron-left" size={14} />
+        All cycles
+      </Link>
+      <div className="page-head page-head--bottom">
+        <div className="page-head__text">
+          <div className="status-line">
+            <StateBadge state={cycle.state} variant="pill" />
+            <span className="mono" title="Full cycle id">
+              {cycle.id}
+            </span>
+          </div>
+          <h1 className="page-head__title--run">{cycleHeadline(cycle, tickets)}</h1>
+          <p>
+            {cycle.epicKey ? (
+              <>
+                Epic <span className="mono">{cycle.epicKey}</span> ·{" "}
+              </>
+            ) : null}
+            {MODE_LABEL[cycle.mode as RunMode] ?? cycle.mode} · started <time dateTime={cycle.startedAt}>{fmtDateTimeUtc(cycle.startedAt)}</time>
+            {recovered > 0 ? ` · ${recovered} step${recovered === 1 ? "" : "s"} failed and recovered` : ""}
+          </p>
+        </div>
+        <div className="page-head__actions">
+          <RerunButton mode={cycle.mode} />
+        </div>
+      </div>
+    </header>
   );
 }
 
-export function cycleDuration(cycle: Pick<CycleSummary, "startedAt" | "endedAt" | "state">, now: number | null): string {
-  const start = Date.parse(cycle.startedAt);
-  if (cycle.endedAt) return formatDuration(Date.parse(cycle.endedAt) - start);
-  if (cycle.state === "running" && now != null) return formatDuration(now - start);
-  return "—";
-}
+/** Starts a new cycle in the same mode (the existing start route decides whether it continues an incomplete one). */
+function RerunButton({ mode }: { mode: string }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-/** "3 open · 2 done" or "none". */
-export function ticketCountText(cycle: Pick<CycleSummary, "ticketCounts" | "ticketTotal">): string {
-  const parts = Object.entries(cycle.ticketCounts).map(([status, n]) => `${n} ${status}`);
-  return parts.length > 0 ? parts.join(" · ") : "no tickets";
-}
+  const rerun = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/workflow/start", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildStartRequestBody((mode === "scan" || mode === "triage" ? mode : "full") as RunMode, "normal")),
+      });
+      const data = await res.json().catch(() => null);
+      if (!res.ok || !data?.cycleId) {
+        setError(res.status === 409 ? "A workflow is already running or needs attention — start it from the dashboard." : (data?.error ?? "Failed to start a new cycle"));
+        return;
+      }
+      // Full navigation keeps this component free of router context (it is also rendered statically in tests).
+      window.location.assign(`/run/${encodeURIComponent(data.cycleId)}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Network error");
+    } finally {
+      setBusy(false);
+    }
+  };
 
-export function CycleHeader({ cycle, now }: { cycle: CycleSummary; now: number | null }) {
   return (
-    <header className="page-header cycle-header">
-      <h1>
-        Cycle <code>{cycle.id}</code> <StateBadge state={cycle.state} />
-      </h1>
-      <p className="muted">
-        Started <time dateTime={cycle.startedAt}>{cycle.startedAt}</time> · Duration {cycleDuration(cycle, now)} · Mode{" "}
-        {cycle.mode} · Epic {cycle.epicKey ?? "none"} · Tickets: {ticketCountText(cycle)}
-      </p>
-    </header>
+    <div className="rerun">
+      <button type="button" className="btn btn--primary" onClick={() => void rerun()} disabled={busy}>
+        {busy ? "Starting…" : "Re-run cycle"}
+      </button>
+      {error ? (
+        <p role="alert" className="rerun__error">
+          {error}
+        </p>
+      ) : null}
+    </div>
   );
 }

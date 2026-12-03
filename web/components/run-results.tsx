@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import type { IssueGroup, RunResults as RunResultsData, RunStatus, ScanResults, TicketRow } from "@/lib/types";
 import {
   MODE_LABEL,
@@ -13,12 +13,16 @@ import {
   reportApiPath,
   resultsApiPath,
 } from "@/lib/results-constants";
+import Link from "next/link";
 import { EmptyState, ExternalLink, ResultsSection, SeverityBadge, StatusBadge, SummaryTile, Tag } from "./results-parts";
+import { ShortId } from "./ui";
 import { ErrorPanel } from "./error-panel";
 import { RunFailure } from "./run-failure";
 
 interface RunResultsProps {
   status: RunStatus;
+  /** Stage tracker shown under the header. */
+  tracker?: ReactNode;
   onStartAnother: () => void;
   onResumeSuccess: (cycleId: string) => void;
 }
@@ -30,7 +34,7 @@ interface RunResultsProps {
  *   triage → Issues + Tickets
  *   full   → Issues + Tickets (with fix columns)
  */
-export function RunResults({ status, onStartAnother, onResumeSuccess }: RunResultsProps) {
+export function RunResults({ status, tracker, onStartAnother, onResumeSuccess }: RunResultsProps) {
   const [data, setData] = useState<RunResultsData | null>(null);
   const [loadFailed, setLoadFailed] = useState(false);
   const [isStarting, setIsStarting] = useState(false);
@@ -56,21 +60,25 @@ export function RunResults({ status, onStartAnother, onResumeSuccess }: RunResul
 
   return (
     <div className="run-results">
-      <header className="run-results__header">
-        <div>
-          <h2 className={status.failed ? "result-failed" : "result-success"}>
-            {status.failed ? COPY.titleFailed : COPY.titleComplete}
-          </h2>
-          <p className="run-results__meta">
-            <Tag tone="accent">{MODE_LABEL[status.mode]}</Tag>
-            {status.endedAt ? <span>{formatDuration(status.startedAt, status.endedAt)}</span> : null}
+      <div className="page-head page-head--bottom">
+        <div className="page-head__text">
+          <div className="status-line">
+            <span className={`pill ${status.failed ? "pill--danger" : "pill--success"}`}>{status.failed ? "Failed" : "Completed"}</span>
+            <ShortId id={status.cycleId} /> · {MODE_LABEL[status.mode]}
+          </div>
+          <h1 className="page-head__title--run">{status.failed ? COPY.titleFailed : COPY.titleComplete}</h1>
+          <p>
+            {status.endedAt ? <>Took <span className="mono text-strong">{formatDuration(status.startedAt, status.endedAt)}</span> · </> : null}
+            <Link href={`/history/${encodeURIComponent(status.cycleId)}`}>Cycle history</Link>
           </p>
         </div>
-        <div className="run-results__links">
+        <div className="page-head__actions">
           {data?.scan.available ? <ExternalLink href={reportApiPath(status.cycleId)}>{COPY.openReport}</ExternalLink> : null}
           {isFull && prUrl ? <ExternalLink href={prUrl}>{COPY.viewPr}</ExternalLink> : null}
         </div>
-      </header>
+      </div>
+
+      {tracker}
 
       {status.failure ? (
         <RunFailure status={status} onResumeSuccess={onResumeSuccess} />
@@ -93,15 +101,8 @@ export function RunResults({ status, onStartAnother, onResumeSuccess }: RunResul
       )}
 
       <div className="result-actions">
-        <button type="button" onClick={handleStartAnother} disabled={isStarting} className="button-primary button-with-loader">
-          {isStarting ? (
-            <>
-              <span className="btn-spinner" aria-hidden="true" />
-              {COPY.starting}
-            </>
-          ) : (
-            COPY.startAnother
-          )}
+        <button type="button" onClick={handleStartAnother} disabled={isStarting} className="btn btn--primary btn--lg">
+          {isStarting ? COPY.starting : COPY.startAnother}
         </button>
       </div>
     </div>
@@ -264,7 +265,7 @@ function TicketsSection({ tickets, isFull }: { tickets: TicketRow[]; isFull: boo
                     {t.jiraUrl ? (
                       <ExternalLink href={t.jiraUrl}>{t.jiraKey}</ExternalLink>
                     ) : (
-                      <span className="muted">{t.jiraKey ?? COPY.noJiraKey}</span>
+                      <span className="muted-text">{t.jiraKey ?? COPY.noJiraKey}</span>
                     )}
                   </td>
                   <td>{t.category}</td>

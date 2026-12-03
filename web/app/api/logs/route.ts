@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireDb } from "@/lib/db";
 import { iterationCycles } from "@/lib/schema";
+import { deriveCycleState } from "@/lib/cycle-state";
 import { desc } from "drizzle-orm";
 
 export async function GET() {
@@ -17,6 +18,7 @@ export async function GET() {
       mode: c.mode,
       startedAt: c.startedAt.toISOString(),
       endedAt: c.endedAt?.toISOString() ?? null,
+      state: deriveCycleState(c),
     })),
   });
 }

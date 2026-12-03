@@ -1,7 +1,21 @@
 import type { Metadata } from "next";
-import Link from "next/link";
-import { DiagnosticsBanner } from "@/components/diagnostics-banner";
+import { IBM_Plex_Mono, IBM_Plex_Sans } from "next/font/google";
+import { SiteHeader } from "@/components/site-header";
 import "./globals.css";
+
+const plexSans = IBM_Plex_Sans({
+  subsets: ["latin"],
+  weight: ["400", "500", "600", "700"],
+  variable: "--font-plex-sans",
+  display: "swap",
+});
+
+const plexMono = IBM_Plex_Mono({
+  subsets: ["latin"],
+  weight: ["400", "500"],
+  variable: "--font-plex-mono",
+  display: "swap",
+});
 
 export const metadata: Metadata = {
   title: "ForgeAI — Autonomous WCAG Remediation",
@@ -15,33 +29,9 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en">
+    <html lang="en" className={`${plexSans.variable} ${plexMono.variable}`}>
       <body>
-        <nav className="site-nav">
-          <div className="site-nav__inner">
-            <Link href="/" className="site-nav__logo">
-              ForgeAI
-            </Link>
-            <div className="site-nav__links">
-              <Link href="/" className="site-nav__link">
-                Dashboard
-              </Link>
-              <Link href="/history" className="site-nav__link">
-                History
-              </Link>
-              <Link href="/settings" className="site-nav__link">
-                Settings
-              </Link>
-              <Link href="/logs" className="site-nav__link">
-                Logs
-              </Link>
-              <Link href="/about" className="site-nav__link">
-                About
-              </Link>
-            </div>
-          </div>
-        </nav>
-        <DiagnosticsBanner />
+        <SiteHeader />
         {children}
       </body>
     </html>

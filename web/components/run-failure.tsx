@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import { ConfirmationDialog } from "./confirmation-dialog";
+import { Icon } from "./ui";
 import type { RunStatus } from "@/lib/types";
 import { buildResumeRequestBody, resumeActionFor } from "@/lib/resume-request";
 
@@ -54,47 +55,51 @@ export function RunFailure({ status, onResumeSuccess }: RunFailureProps) {
   };
 
   return (
-    <div role="alert" className="start-blocked-error">
-      <p>
-        <span aria-hidden="true">⚠ </span>
-        Failed at step <code>{failure.node}</code>
-        {failure.category ? <> ({failure.category})</> : null}
-        {failure.message ? <>: {failure.message}</> : null}
-      </p>
-      {failure.requestId ? (
-        <p className="muted">
-          <small>Request id: {failure.requestId}</small>
+    <div role="alert" className="notice notice--danger">
+      <Icon name="alert" size={18} />
+      <div className="notice__body">
+        <p>
+          Failed at step <code>{failure.node}</code>
+          {failure.category ? <> ({failure.category})</> : null}
+          {failure.message ? <>: {failure.message}</> : null}
         </p>
-      ) : null}
-      {error ? <p>{error}</p> : null}
-      {action === "plain" ? (
-        <button type="button" className="button-secondary" onClick={() => void resume(false)} disabled={isResuming}>
-          {isResuming ? "Resuming..." : "Resume"}
-        </button>
-      ) : null}
+        {failure.requestId ? (
+          <p className="muted-text small">
+            Request id: <span className="mono">{failure.requestId}</span>
+          </p>
+        ) : null}
+        {error ? <p>{error}</p> : null}
+        <div className="notice__actions">
+          {action === "plain" ? (
+            <button type="button" className="btn btn--secondary btn--sm" onClick={() => void resume(false)} disabled={isResuming}>
+              {isResuming ? "Resuming..." : "Resume"}
+            </button>
+          ) : null}
+          {action === "force" ? (
+            <button type="button" className="btn btn--secondary btn--sm" onClick={() => setIsDialogOpen(true)} disabled={isResuming}>
+              Resume anyway (force)
+            </button>
+          ) : null}
+        </div>
+      </div>
       {action === "force" ? (
-        <>
-          <button type="button" className="button-secondary" onClick={() => setIsDialogOpen(true)} disabled={isResuming}>
-            Resume anyway (force)
-          </button>
-          <ConfirmationDialog
-            isOpen={isDialogOpen}
-            mode="full"
-            onModeChange={() => {}}
-            onCancel={() => setIsDialogOpen(false)}
-            onConfirm={() => void resume(true)}
-            isStarting={isResuming}
-            title="Resume despite a permanent error"
-            notice={
-              <p>
-                This failure was permanent. Fix the cause first (credentials, configuration or the request
-                itself), then resume cycle <code>{status.cycleId}</code> from step <code>{failure.node}</code>.
-              </p>
-            }
-            confirmLabel="Resume anyway"
-            lockMode
-          />
-        </>
+        <ConfirmationDialog
+          isOpen={isDialogOpen}
+          mode="full"
+          onModeChange={() => {}}
+          onCancel={() => setIsDialogOpen(false)}
+          onConfirm={() => void resume(true)}
+          isStarting={isResuming}
+          title="Resume despite a permanent error"
+          notice={
+            <p>
+              This failure was permanent. Fix the cause first (credentials, configuration or the request
+              itself), then resume cycle <code>{status.cycleId}</code> from step <code>{failure.node}</code>.
+            </p>
+          }
+          confirmLabel="Resume anyway"
+          lockMode
+        />
       ) : null}
     </div>
   );

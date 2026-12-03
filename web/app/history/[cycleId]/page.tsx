@@ -18,9 +18,9 @@ export default async function CycleHistoryPage({ params }: { params: Promise<{ c
   } catch (err) {
     console.error("[history] getCycleHistory failed:", sanitizeLogLine(err instanceof Error ? err.message : String(err)));
     return (
-      <main className="container">
+      <main className="page">
         <p role="alert">Cycle history could not be loaded. Check that the database is reachable and migrated.</p>
-        <Link href="/history">← All cycles</Link>
+        <Link href="/history" className="back-link">All cycles</Link>
       </main>
     );
   }

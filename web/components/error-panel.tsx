@@ -1,35 +1,26 @@
+import Link from "next/link";
+import { Icon } from "./ui";
+
 interface ErrorPanelProps {
   error: string;
   isStalled?: boolean;
+  /** For a stalled run: links to the cycle's history so the cause can be inspected. */
+  cycleId?: string;
 }
 
-export function ErrorPanel({ error, isStalled }: ErrorPanelProps) {
+export function ErrorPanel({ error, isStalled, cycleId }: ErrorPanelProps) {
   return (
-    <div className="error-panel" role="alert">
-      <div className="error-icon">
-        <svg
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-          aria-hidden="true"
-        >
-          <path
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            strokeWidth={2}
-            d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-          />
-        </svg>
-      </div>
-      <div className="error-content">
-        <h3>{isStalled ? "Pipeline Stalled" : "Error"}</h3>
+    <div className="notice notice--danger error-panel" role="alert">
+      <Icon name="alert" size={20} />
+      <div className="notice__body">
+        <h2 className="notice__title">{isStalled ? "Pipeline stalled" : "Something went wrong"}</h2>
         <p>{error}</p>
-        {isStalled && (
-          <p className="error-guidance">
-            The previous pipeline run did not complete. Please check the
-            activity logs and resolve any issues before starting a new run.
+        {isStalled ? (
+          <p className="error-panel__guidance">
+            The previous pipeline run did not complete. Check the activity logs and resolve any issues before starting a new run.{" "}
+            {cycleId ? <Link href={`/history/${encodeURIComponent(cycleId)}`}>View this cycle</Link> : null}
           </p>
-        )}
+        ) : null}
       </div>
     </div>
   );

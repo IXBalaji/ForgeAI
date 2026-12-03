@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, type ReactNode } from "react";
 import type { RunMode } from "@/lib/types";
+import { RUN_DEPTH_OPTIONS } from "@/lib/results-constants";
 
 interface ConfirmationDialogProps {
   isOpen: boolean;
@@ -17,12 +18,6 @@ interface ConfirmationDialogProps {
   lockMode?: boolean;
 }
 
-const MODE_OPTIONS: Array<{ value: RunMode; label: string; description: string }> = [
-  { value: "scan", label: "Scan report", description: "Scan the site and generate the accessibility report only. No tickets, no fixes." },
-  { value: "triage", label: "Scan + classify", description: "Scan and classify every issue found, then create tickets. Nothing gets fixed — tickets are left \"open\" for later." },
-  { value: "full", label: "Scan + classify + fix", description: "The complete autonomous pipeline: scan, classify, fix, review, deploy to QA, verify, and release." },
-];
-
 export function ConfirmationDialog({
   isOpen,
   mode,
@@ -30,9 +25,9 @@ export function ConfirmationDialog({
   onCancel,
   onConfirm,
   isStarting,
-  title = "Start Remediation Pipeline",
+  title = "Start a cycle",
   notice,
-  confirmLabel = "Start Pipeline",
+  confirmLabel = "Start cycle",
   lockMode = false,
 }: ConfirmationDialogProps) {
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
@@ -92,7 +87,7 @@ export function ConfirmationDialog({
           {notice && <div className="dialog-notice" role="note">{notice}</div>}
           <fieldset className="mode-picker">
             <legend>Run depth</legend>
-            {MODE_OPTIONS.map((option) => (
+            {RUN_DEPTH_OPTIONS.map((option) => (
               // eslint-disable-next-line jsx-a11y/label-has-associated-control -- input is nested; label text is {option.label} (rule can't see past depth 2)
               <label key={option.value} className="mode-option">
                 <input
@@ -103,9 +98,8 @@ export function ConfirmationDialog({
                   onChange={() => onModeChange(option.value)}
                   disabled={isStarting || lockMode}
                 />
-                <span>
+                <span className="mode-option__text">
                   <strong>{option.label}</strong>
-                  <br />
                   <span className="mode-option-description">{option.description}</span>
                 </span>
               </label>
@@ -145,7 +139,7 @@ export function ConfirmationDialog({
             type="button"
             onClick={onCancel}
             disabled={isStarting}
-            className="button-secondary"
+            className="btn btn--secondary"
           >
             Cancel
           </button>
@@ -153,7 +147,7 @@ export function ConfirmationDialog({
             type="button"
             onClick={onConfirm}
             disabled={isStarting}
-            className="button-primary"
+            className="btn btn--primary"
           >
             {isStarting ? "Starting..." : confirmLabel}
           </button>

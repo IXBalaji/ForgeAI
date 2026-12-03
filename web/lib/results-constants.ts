@@ -59,7 +59,7 @@ export const STAGE_LABEL: Record<Stage, string> = {
   triage: "Classify",
   fix: "Fix",
   review: "Review",
-  autofix: "Autofix",
+  autofix: "Auto-fix",
   deploy: "Deploy",
   cleanup: "Cleanup",
   verify: "Verify",
@@ -90,6 +90,13 @@ export const MODE_LABEL: Record<RunMode, string> = {
   triage: "Scan + classify",
   full: "Scan + classify + fix",
 };
+
+/** Run-depth choices shared by the dashboard start card and the confirmation dialog (scan < triage < full). */
+export const RUN_DEPTH_OPTIONS: ReadonlyArray<{ value: RunMode; label: string; short: string; description: string }> = [
+  { value: "scan", label: MODE_LABEL.scan, short: "Report only. No tickets, no fixes.", description: "Scan the site and generate the accessibility report only. No tickets, no fixes." },
+  { value: "triage", label: MODE_LABEL.triage, short: "Create tickets, leave them open", description: "Scan and classify every issue found, then create tickets. Nothing gets fixed — tickets are left \"open\" for later." },
+  { value: "full", label: MODE_LABEL.full, short: "Full pipeline through to release", description: "The complete autonomous pipeline: scan, classify, fix, review, deploy to QA, verify, and release." },
+];
 
 export const SEVERITY_LABEL: Record<Severity, string> = {
   critical: "Critical",

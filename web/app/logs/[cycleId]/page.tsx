@@ -1,32 +1,9 @@
-"use client";
+import { notFound, redirect } from "next/navigation";
+import { CYCLE_ID_PATTERN } from "@/lib/results-constants";
 
-import { use, useEffect, useState } from "react";
-
-export default function LogDetailPage({ params }: { params: Promise<{ cycleId: string }> }) {
-  const { cycleId } = use(params);
-  const [content, setContent] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    fetch(`/api/logs/${cycleId}`)
-      .then(async (res) => {
-        if (!res.ok) {
-          const body = await res.json().catch(() => ({}));
-          throw new Error(body.error ?? "Failed to load log");
-        }
-        return res.text();
-      })
-      .then(setContent)
-      .catch((err) => setError(err.message));
-  }, [cycleId]);
-
-  return (
-    <main className="container">
-      <header className="page-header">
-        <h1>Cycle {cycleId}</h1>
-      </header>
-      {error && <p>{error}</p>}
-      {content !== null && <pre className="log-view">{content}</pre>}
-    </main>
-  );
+/** Old per-cycle log URL: the Logs page now shows the selected cycle in `?cycle=` so it can be shared. */
+export default async function LogDetailPage({ params }: { params: Promise<{ cycleId: string }> }) {
+  const { cycleId } = await params;
+  if (!CYCLE_ID_PATTERN.test(cycleId)) notFound();
+  redirect(`/logs?cycle=${encodeURIComponent(cycleId)}`);
 }
